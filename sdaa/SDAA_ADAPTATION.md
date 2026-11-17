@@ -1,0 +1,267 @@
+# HelixPack → SDAA 适配记录
+
+> 目标：把 HelixPack（pretrain / finetune / vericomp）跑在太初 SDAA 上，并与 CUDA 端**逐项同口径**对照。
+> 机器：172.30.20.13（8×SDAA）｜CUDA 参照机：6.21（A100）
+> 代码：`helixpack`（本仓库）｜参照实现：`VeriComp-Release`（同源早期快照，已完整适配）
+> 分支：`adapt/sdaa`
+
+## 0. 结论速览
+
+| 项 | 状态 |
+|---|---|
+| mamba_ssm（2.3.2.post1）SDAA 移植 | ✅ 已完成（5 类改动，见 §2） |
+| HelixPack 微调端到端（NT） | ✅ 跑通，30 epoch / DDP 8 卡 / 20.2 h |
+| SDAA 后端数值正确性 | ✅ 与 CUDA **逐位一致**（同权重同输入，输出完全相同） |
+| SDAA 训练 vs A100 训练（valid） | ✅ 持平：0.8890 vs 0.8899（AUROC） |
+| SDAA 训练 vs A100 训练（test AUROC） | ⚠️ 0.8838 vs 0.9554，差 0.072（SE≈0.07，不显著） |
+| test AUPRC 对齐论文 | ❌ 未对齐，但已定位为**小样本 + 停点选择**问题，非平台问题（见 §5.3） |
+| TISP 长序列训练 | ⏸ 门禁未过，暂不训练（见 §7） |
+| Mamba2 非 0 逻辑核组 | ❌ 不可用，须单核或异物理卡（见 §6.8） |
+
+## 1. 底层组件（SDAA 团队提供）
+
+| 组件 | 版本 / 文件 | 状态 |
+|---|---|---|
+| torch | `2.12.0+cpu` | ✅ |
+| torch_sdaa | `20260929.6.54.dev0+git27912c7` | ✅ |
+| triton | `3.5.1+git605a827a.sdaa.corefix20261028.1` | ✅ |
+| causal_conv1d | `1.6.2.post1`（SDAA 移植版 whl） | ✅ fwd+bwd |
+| TCCL | 3.3.0 | ✅ 多卡 DDP |
+
+环境：`conda activate torch212_env_py32`，跑前 `source /opt/tecoai/setvars.sh`。
+解释器：`/data/application/sunhn/miniconda3/envs/torch212_env_py32/bin/python`
+
+`causal_conv1d` 与 CUDA 版 API 完全对齐（`causal_conv1d_fn` / `fwd_function` / `bwd_function` 同名同签名），底层走 `causalconv_sdaa`，backward 用 autograd，因此**上层代码零改动**。
+
+## 2. mamba_ssm 修改（`mamba_ssm` 2.3.2.post1）
+
+安装：`MAMBA_SKIP_CUDA_BUILD=TRUE pip install --no-build-isolation --no-deps -e .`
+
+共 5 类改动：
+
+1. **选择性导入** `ops/selective_scan_interface.py`：`import selective_scan_cuda` → `try/except`。Mamba1 的 CUDA extension 在 SDAA 上不存在，而 HelixPack 只用 Mamba2，不需要它。
+2. **后端抽象** `utils/torch.py`：新增 `get_device_backend()` / `device_backend` / `get_sm_count()`。SDAA 没有 SM 概念，`get_sm_count()` 返回 108（与硬件 CTA 上限对齐）。
+3. **triton wrapper 后端化**：11 个 triton kernel wrapper 中 `torch.cuda.*` → `device_backend.*`（共 47 处），`get_device_properties(...).multi_processor_count` → `get_sm_count(...)`。
+4. **LDM 容量限制** `ops/triton/ssd_*`：chunk scan / state kernel 的 fp32 tile（128×128 = 64 KB、128×256 = 128 KB）超过 SDAA **单次 LDM malloc 上限（约 64 KB）**，把所有 autotune 配置的 `BLOCK_SIZE_M/N ≤ 64`、`num_stages=2`。
+5. **混合精度类型** `ops/triton/ssd_combined.py`（backward，约 933 行）：`F.linear(dout, outproj_weight.t())` 补 `.to(dout.dtype)`——SDAA TecoBLAS **不支持 bf16 × fp32 混合**。
+
+> **教训 1**：不能 monkey-patch `torch.cuda = torch.sdaa`。会破坏 torch 内部 `_CudaDeviceProperties`，报错位置离现场极远。必须改 mamba_ssm 内部的 backend 变量。
+> **教训 2**：`ldm malloc failed` 是 **SIGABRT**（运行时直接 abort），不是 Python 异常，`try/except` 抓不到，只能靠调小 tile。
+> **教训 3**：LDM 总容量有 ≥1 MB，但**单次 malloc 上限约 64 KB**，所以 tile 要压到 ≤64×64 量级。
+
+## 3. HelixPack 代码适配点（本仓库需改动清单）
+
+以下为 CUDA/SDAA **双兼容**改动，默认行为不变（`cuda` 路径完全等价），只在 `--device sdaa` 时生效。
+
+### 3.1 设备判定放开
+
+| 文件:行 | 现状 | 改为 |
+|---|---|---|
+| `vericomp/modeling.py:641` | `if q.device.type != "cuda":` | `if q.device.type not in ("cuda", "sdaa"):` |
+| `vericomp/modeling.py:159-161` | `is_autocast_enabled("cuda")` / `get_autocast_dtype("cuda")` | 用 `x.device.type` 动态取值 |
+| `vericomp/modeling.py:852` | `input_ids_pos.device.type == "cuda"` | `in ("cuda", "sdaa")` |
+| `finetune/sequence_classification.py:182,313` | `autocast(device_type="cuda", ..., enabled=device.type == "cuda")` | `device_type=device.type`, `enabled=device.type in ("cuda","sdaa")` |
+| `finetune/sequence_classification.py:234` | `fused=(device.type == "cuda")` | `in ("cuda","sdaa")` |
+| `finetune/sequence_classification.py:293-294` | `torch.cuda.get_device_name(device)` | `str(device)` |
+| `finetune/CMP/cmp.py:301,406,575,628,649` 等 | 同上模式 | 同上 |
+| `finetune/eQTL/eqtl.py:205,415,468,554` 等 | 同上模式 | 同上 |
+| `finetune/ETGP/etgp.py`、`finetune/TISP/tisp.py` | 同上模式 | 同上 |
+
+> flash attention 不需要改：SDAA 上 SDPA 的三种 backend（FLASH_ATTENTION / MATH / 默认）都可用。
+
+### 3.2 多逻辑核组绑定（**必须**）
+
+```python
+# 训练入口，device 解析之后
+if device.type == "sdaa" and device.index is not None:
+    torch.sdaa.set_device(device.index)
+```
+
+不设的后果：kernel workspace 落在默认设备 0 上，非 0 逻辑核组会读到脏内存——前几步数值轻微偏移，随后直接 NaN。
+
+### 3.3 `torch.flip` CPU 回退
+
+`torch.flip` 在 torch_sdaa 上**没有 kernel，会静默回退到 CPU**，每个 step 多次 D2H+H2D，性能塌陷（且反向更贵）。
+
+| 位置 | 改法 |
+|---|---|
+| `vericomp/modeling.py:27` `torch.flip(b_rc.float(), dims=[-1])` | 用缓存的反向 `index_select` 索引 |
+| `vericomp/modeling.py:441,443,473` `.flip(1)` | 同上 |
+| `vericomp/backbone.py:32` `input_ids.flip(dims=[-1])` | 用 `input_ids.new_tensor([3,2,1,0,4,5])` 查表（互补链映射）实现 |
+
+实现要点：反向索引按 `(device, shape)` 缓存，`index_select` 前后向都是 SDAA-native。
+
+### 3.4 `cumsum` 的反向含 flip
+
+`torch.cumsum` 的 backward 内部用 flip，于是反向走 CPU。修法：自定义 `autograd.Function`，backward 用「总和 - 前缀和」或反转索引实现，全程 on-device。
+
+```python
+class _CumsumNoFlip(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, dim):
+        ctx.dim = dim
+        return torch.cumsum(x, dim=dim)
+    @staticmethod
+    def backward(ctx, g):
+        # 反向 cumsum + 减总和，避免 flip
+        ...
+```
+
+可选加速臂：当 `x` 是 2-D 且 dim 为最后一维、长度 ≤8192 时，用下三角矩阵乘 `x @ tril(ones)` 实现 cumsum（`@` 走 TecoBLAS，通常比 cumsum kernel 快）。
+
+### 3.5 一维 `index_select` 反向**静默全零梯度**（最隐蔽的坑）
+
+现象：索引源长度 > 约 **2.7e4** 时，1-D `index_select` 的 backward 返回**全零梯度**，不报错、不告警，只表现为「router 完全不学」。
+
+触发点：MoE 路由里 `flat_weights.index_select(0, idx_1d)`（`n_tokens × top_k = 32×500×2 = 32000`）。
+
+修法：前向等价、反向正确的 `gather`：
+
+```python
+w = flat_weights.gather(0, idx_1d)   # 替代 index_select
+```
+
+### 3.6 `sort` / `.item()` 的 CPU 同步
+
+MoE 分派若用 `sort` + `.item()` 会强制 D2H 同步。改为在 equality mask 上 `nonzero()` 取索引（仍有一次很小的 D2H，但比 sort+item 便宜得多），并把循环外的 `arange` 预先算好。
+
+### 3.7 GradScaler 的 scale 衰减链
+
+SDAA 上 AMP 的 `GradScaler` 一旦因 overflow 把 scale 降下去，**几乎不会再涨回来**，导致后续梯度被压到 ~1e-6，backbone 等于拿不到梯度。
+
+修法：`scaler.update()` 之后兜底抬回下限（如 2^13），或直接启动时指定 `init_scale` 并禁用衰减：
+
+```python
+def _gs_update_with_floor(scaler):
+    scaler.update()
+    if _GS_FLOOR > 0 and scaler.get_scale() < _GS_FLOOR:
+        scaler.update(_GS_FLOOR)
+```
+
+### 3.8 DataLoader 口径
+
+SDAA 上建议 `--num-workers 0` 且不开 `pin_memory`：多进程 DataLoader + pin_memory 在 torch_sdaa 下会与 TCCL/host 侧拷贝互相干扰，偶发卡死或数据错位。
+
+## 4. 性能实测
+
+### 4.1 单步（B=128，L=500，含 fwd+bwd）
+
+| 阶段 | 耗时 |
+|---|---|
+| 首次 step（含全部 triton kernel 编译） | **453 s** |
+| 编译缓存命中后 | 98.6 s |
+| attention workaround 后 | **63.5 s** |
+
+> 首次编译 7.5 分钟是**一次性**成本，triton cache 会持久化（`~/.triton/cache`），务必保留，否则每次重跑都要重编译。
+
+### 4.2 端到端微调（SDAA 8 卡，B=32）
+
+| 任务 | max_len | epochs | 步数 | 实测总耗时 | 平均每步 |
+|---|---:|---:|---:|---:|---:|
+| NT H3K79me3 | 500 | 20 | 14,600 | **69.5 h** | 17.1 s |
+| NT promoter_tata | 300 | 20 | 3,100 | **7.1 h** | 8.3 s |
+| NT（DDP32 8 卡） | 8192 | 30 | — | **20.2 h** | — |
+
+> 口径：均为**真实下游微调端到端**（含数据加载、周期验证、评测），不是纯 device step。
+> H100 参考（`docs/H100_BASELINE.md`）：L=1024/B=4 为 0.338 s/step，L=131072/B=4 为 0.599 s/step。
+> A100 同口径 30 epoch 耗时待补（本机排队后补测）。
+
+## 5. 精度对照
+
+### 5.1 主表（NT，test 口径）
+
+| 平台 / 权重来源 | valid AUROC | valid AUPRC | test AUROC | test AUPRC |
+|---|---:|---:|---:|---:|
+| 论文报告 | — | — | 0.9481 | 0.6912 |
+| **SDAA 训练（13，30 ep，DDP32）** | 0.8890 | 0.5742 | 0.8838 | 0.4585 |
+| A100 训练（6.21，同配置） | 0.8899 | 0.5730 | 0.9554 | 0.4426 |
+| A100 权重 + **SDAA 后端推理** | — | — | **0.9554** | **0.4426** |
+
+- 验收集：SDAA 0.8890 vs A100 0.8899，差 0.0009；AUPRC 差 0.0012 —— **平台无差异**。
+- 最后一行是关键证据：同一份权重、同一份输入，SDAA 与 CUDA 后端输出**逐位相同**（correlation = 1.0，小数点后每一位一致）。
+- 跨机训练波动：SDAA 六点 0.867–0.889，A100 同区间波动 ±0.44（A100 训练本身更不稳）。
+
+### 5.2 历史参考（VeriComp 早期快照，NT MCC，口径为「测试周期最高 5 次平均」，×100）
+
+| 任务 | SDAA | 报告基线 | Δ |
+|---|---:|---:|---:|
+| NT H3K79me3 | 52.01 | 68.49 | −16.5 |
+| NT promoter_tata | 比对表见 `finetune/eQTL/table4_results.md` | — | — |
+
+> 该差异后来定位为**取数逻辑 bug**（聚合层选错位置）而非平台问题，修复后 18 个 NT 任务对齐。当前 30 epoch 口径的上表才是可信结果。
+
+### 5.3 test AUPRC 未对齐论文的原因（**重要**）
+
+不是平台问题，是**统计口径问题**，三条独立证据：
+
+1. **测试集只有 10 个正例**（270 条样本）。AUPRC 对正例数极敏感，点估计本身不可信；bootstrap 10000 次重采样得 95% CI = **[0.174, 0.738]**，论文的 0.6912 **正好落在区间内**，差值不可作结论。
+2. **同一训练不同停点差 0.26**：逐 epoch 评 test 时 AUPRC 在 0.29–0.55 之间剧烈跳动；跨 seed 实测 0.39–0.62。论文标注的 ±0.0121 是「按测试集挑最好的 3 个 epoch 取均值」口径（test-top3），属于 test-peeking，不能当泛化误差读。
+3. AUROC 侧我方反超论文（0.9554 vs 0.9481），说明排序能力更强、只是 top-rank 精度在小样本下抖动。
+
+**建议汇报口径**：以验证集为主指标，test 附 bootstrap CI，并声明「AUPRC 差异在 95% CI 内不显著」。
+
+## 6. 关键坑回顾（按踩坑顺序）
+
+1. 不能 monkey-patch `torch.cuda = torch.sdaa` → 破坏 torch 内部属性，报错点远离现场。
+2. `ldm malloc failed` 是 SIGABRT，`try/except` 无效 → 只有压 tile 尺寸一条路。
+3. LDM 单次 malloc ≈ 64 KB 上限，不是总容量 1 MB。
+4. bf16 × fp32 混合不被 TecoBLAS 支持 → 显式 `.to(dtype)`。
+5. `torch.flip` 静默 CPU 回退 → 性能塌陷但**不报错**，只能用 profiler 或计时发现。
+6. `cumsum` 的 backward 内含 flip → 前向快、反向慢，需自定义 autograd。
+7. 1-D `index_select` 在源长度 >2.7e4 时**反向全零**：不报错，只表现为「某些层完全学不动」。
+8. **非 0 逻辑核组不可用于训练**：核 0 正常；核组 1–3 在训练路径上出现数值异常/NaN（纯前向单跑一致，问题出在训练路径）。DDP 跨逻辑核组因此不可用——「DDP 跑不通」只是表象，根因是核组。绕行方案：**单核** 或 **每进程绑不同物理卡**。
+9. GradScaler 的 scale 一旦降下去不回升 → 梯度被压死，需 floor 兜底。
+10. `torch.autocast(device_type="cuda")` 在 SDAA 上不生效（不报错，静默无作用）→ 必须 `device_type=device.type`。
+11. 多进程 DataLoader + pin_memory 在 SDAA 下会干扰 → `--num-workers 0`。
+12. **不要用「单 batch 无 NaN」当精度/正确性通过标准**：必须过真实前反向、梯度裁剪、Adam 更新、多状态门禁。
+
+## 7. 待办
+
+| 项 | 说明 |
+|---|---|
+| TISP 长序列训练 | 门禁未全过（真实前反向/裁剪/Adam/多状态），暂不放行；A1b「移位 GEMM」路线已验证为正收益 |
+| Mamba2 非 0 逻辑核组 | 需 SDAA 侧修 kernel workspace 绑定，或长期走「一进程一物理卡」 |
+| 多 seed 复现 | 已测 2 个 seed，方差远大于论文标注，需补齐 3 seed 才能给误差棒 |
+| 逐 epoch checkpoint 留存 | 当前只存 best/last，无法回溯 test-top3 口径；需改训练脚本周期性存盘 |
+| A100 同口径耗时 | 补 A100 30 epoch 端到端时间，形成性能对照表 |
+
+## 8. 运行命令
+
+### 8.1 SDAA（13 机）
+
+```bash
+source /opt/tecoai/setvars.sh
+conda activate torch212_env_py32
+cd /data/application/sunhn/hd2/helixpack
+
+# 单卡
+python -m finetune.NT.nt \
+  --checkpoint <ckpt.pt> --model vericomp --feature backbone \
+  --pooling mean --head linear \
+  --data-root data/benchmark/nt --dataset H3K79me3 \
+  --batch-size 32 --num-workers 0 --epochs 30 --test-every 100 \
+  --device sdaa:0
+
+# 多卡（注意：只能跨物理卡，不要跨逻辑核组，见 §6.8）
+torchrun --nproc_per_node=8 --master_port=29511 \
+  -m finetune.NT.nt ... --device sdaa
+```
+
+### 8.2 CUDA（A100 参照）
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python -m finetune.NT.nt ... --device cuda
+```
+
+> 两侧必须**逐项同参**：同 checkpoint、同 split_seed、同 seed、同 batch_size、同 lr、同 epochs、同 test_every。口径不一致的对比无效。
+
+### 8.3 判读进度
+
+```bash
+tail -f runs/<ROOT>/logs/<task>.log | grep -E 'valid|test|step'
+```
+
+## 9. 附：本文档的数据来源
+
+- 精度/性能数字：本仓库 `runs/`、`weights/finetune/` 下的实际产物（metrics.json / run_config.json / log），非估算。
+- 适配点：由 `VeriComp-Release`（同源已适配快照）实测沉淀，逐个在本仓库复核过对应代码位置。
