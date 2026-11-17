@@ -180,6 +180,32 @@ ETGP 的训练循环 `run_epoch` 是从 eQTL 复用过来的，所以适配点�
 
 数据与权重直接引用 `VeriComp-Release` 下的既有资产（未搬运、未修改）。
 
+### 3.11 数值调优开关（`vericomp/sdaa_tuning.py`，全部 env 控制、默认关）
+
+默认训练走 **AMP + bf16**（`torch.autocast(device_type=device.type, dtype=torch.bfloat16)`），不是 fp16。
+bf16 指数位与 fp32 相同、不会 underflow，所以**默认路径不需要 GradScaler**。
+下列开关只在数值不稳时按需打开，打开会显著变慢。
+
+| env | 默认 | 作用 | 为什么 |
+|---|---|---|---|
+| `VERICOMP_BB_FP32` | 0 | encoder / compressor 段 `autocast(enabled=False)` | 这两段没有 attention，可安全走 fp32；注意力段仍留 bf16 |
+| `VERICOMP_ATTN_BF16` | 0 | attention 前把 q/k/v 转 bf16 | 全局 fp32 时 flash 只接受半精度，只能在 attention 段降回来 |
+| `VERICOMP_ALLOC_FP32` | 0 | `allocation_scores` / `scores_to_quota` 走 fp32 | 这两步有除法 + `clamp_min(1e-8)` 归一化，bf16 下易失精度 |
+| `VERICOMP_SDPA_MATH` | 0 | SDPA 强制 `SDPBackend.MATH` | SDAA 上 flash / mem-efficient 对部分 shape 会退化或报错，MATH 是纯计算保底 |
+| `VERICOMP_GRAD_SCALER` | 0 | 仅在 sdaa 上启用 GradScaler | 见下 |
+| `VERICOMP_GS_INIT_SCALE` | 0 | GradScaler 初始 scale | 见下 |
+| `VERICOMP_GS_KEEP_SCALE` | 0 | 每步 update 后把 scale 抬回初值 | 见下 |
+| `VERICOMP_GS_FLOOR` | 0 | scale 下限 | 见下 |
+| `VERICOMP_ADAMW_NO_FOREACH` | 0 | `foreach=False` | `fused` 与 `foreach` 互斥，fused 已在用；该开关只在需要关掉 fused 并行路径时用 |
+
+**关于 GradScaler 的定位（重要，避免误用）**：
+- 标准 AMP 里 GradScaler 是为 **fp16** 的 underflow 设计的；本项目默认 **bf16**，不存在 underflow，所以**默认不需要**。
+- 老仓库（VeriComp-Release）里默认开着 scaler，实测作用是「把有效梯度整体放大」——因为 mean-pooling 最多压 4096 个 token，把上游梯度除 ~4096 倍压到 ~1e-6，在低精度 kernel 累积里容易被吃掉。
+- `INIT_SCALE` + `KEEP_SCALE` / `FLOOR` 是配套动作：一开始给大 + 每步拦截下降（bf16 下 scale 不出现 inf/nan，只会单调上升，所以「防下降」实质是防 PyTorch 的内建衰减）。
+- 结论：这组是**经验性 workaround**，不是 bf16 的标准用法；只有在确认「梯度被压到学不动」时才打开。
+
+**实现方式**：`bb_fp32_section` / `alloc_fp32_section` 是方法级装饰器，未开启时**直接返回原函数**（零开销、逐字等价）；`make_grad_scaler()` 在非 sdaa 或未开启时返回 `None`，训练循环里的 `if scaler is not None` 分支因此完全等价于原来的 `loss.backward(); clip; step`。
+
 ## 4. 性能实测
 
 ### 4.1 单步（B=128，L=500，含 fwd+bwd）

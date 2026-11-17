@@ -194,6 +194,9 @@ def evaluate(model, loader, device, *, threshold: float | None = None,
     return metrics
 
 
+from vericomp.sdaa_tuning import ADAMW_NO_FOREACH, make_grad_scaler
+
+
 def train_task(args, *, task_family: str, dataset_loader):
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError(f"{task_family} downstream evaluation requires CUDA")
@@ -237,7 +240,12 @@ def train_task(args, *, task_family: str, dataset_loader):
     optimizer = torch.optim.AdamW(
         params, lr=args.lr, weight_decay=args.weight_decay,
         fused=(device.type in ("cuda", "sdaa")),
+        # fused 与 foreach 互斥：只有显式要求时才传 foreach=False
+        **({"foreach": False} if ADAMW_NO_FOREACH else {}),
     )
+    # SDAA only: None unless VERICOMP_GRAD_SCALER=1, so the CUDA path is
+    # byte-for-byte identical to before.
+    scaler = make_grad_scaler(device)
     total_updates = args.epochs * max(1, len(loaders["train"]))
     if args.scheduler == "plateau":
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
@@ -318,9 +326,17 @@ def train_task(args, *, task_family: str, dataset_loader):
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16,
                                 enabled=device.type in ("cuda", "sdaa")):
                 output = model(input_ids, labels)
-            output["loss"].backward()
-            torch.nn.utils.clip_grad_norm_(params, args.max_grad_norm)
-            optimizer.step(); optimizer.zero_grad(set_to_none=True)
+            if scaler is not None:
+                scaler.scale(output["loss"]).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(params, args.max_grad_norm)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                output["loss"].backward()
+                torch.nn.utils.clip_grad_norm_(params, args.max_grad_norm)
+                optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
             if args.scheduler != "plateau":
                 scheduler.step()
             global_step += 1
