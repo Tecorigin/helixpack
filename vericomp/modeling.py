@@ -21,10 +21,57 @@ from mamba_ssm import Mamba2
 from .config import VeriCompConfig
 
 
+# --- SDAA helpers (双兼容；CUDA 上是等价的 index_select / cumsum) ---
+_REV_IDX_CACHE: dict = {}
+
+
+def _reverse_index(n: int, device) -> Tensor:
+    """缓存的 [n-1, n-2, ..., 0] 索引，用于替代 torch.flip。"""
+    key = (n, str(device))
+    idx = _REV_IDX_CACHE.get(key)
+    if idx is None:
+        idx = torch.arange(n - 1, -1, -1, device=device, dtype=torch.long)
+        _REV_IDX_CACHE[key] = idx
+    return idx
+
+
+def _flip_align(x: Tensor, dim: int) -> Tensor:
+    """等价 torch.flip，但不走 CPU 回退（torch_sdaa 无 flip kernel）。"""
+    if x.device.type != "sdaa":
+        return torch.flip(x, dims=[dim])
+    dim = dim if dim >= 0 else x.dim() + dim
+    return x.index_select(dim, _reverse_index(x.shape[dim], x.device))
+
+
+class _CumsumNoFlip(torch.autograd.Function):
+    """前向 cumsum；反向用「反向 cumsum + 总和相减」，避免 flip 落到 CPU。"""
+
+    @staticmethod
+    def forward(ctx, x, dim):
+        ctx.dim = dim
+        ctx.save_for_backward(x)
+        return torch.cumsum(x, dim=dim)
+
+    @staticmethod
+    def backward(ctx, g):
+        (x,) = ctx.saved_tensors
+        dim = ctx.dim
+        if x.device.type != "sdaa":
+            return torch.flip(torch.cumsum(torch.flip(g, dims=[dim]), dim=dim), dims=[dim]), None
+        total = g.sum(dim=dim, keepdim=True)
+        rev = torch.cumsum(_flip_align(g, dim), dim=dim)
+        return total - _flip_align(rev, dim) + g, None
+
+
+def cumsum_dev(x: Tensor, dim: int) -> Tensor:
+    return _CumsumNoFlip.apply(x, dim)
+
+
+
 def quota_js_divergence(b_pos: Tensor, b_rc: Tensor) -> Tensor:
     """Symmetric JS divergence between forward and aligned quota fields."""
     p = b_pos.float()
-    q = torch.flip(b_rc.float(), dims=[-1])
+    q = _flip_align(b_rc.float(), -1)
     p = p / p.sum(dim=-1, keepdim=True).clamp_min(1e-8)
     q = q / q.sum(dim=-1, keepdim=True).clamp_min(1e-8)
     midpoint = 0.5 * (p + q)
@@ -155,10 +202,11 @@ class DNAEmbeddingAndShallowEncoder(nn.Module):
     def forward(self, input_ids: Tensor) -> Tensor:
         x = self.embedding(input_ids)
         if self.bf16_residual_stream:
+            _dt = x.device.type
             autocast_bf16 = (
-                x.device.type == "cuda"
-                and torch.is_autocast_enabled("cuda")
-                and torch.get_autocast_dtype("cuda") == torch.bfloat16
+                _dt in ("cuda", "sdaa")
+                and torch.is_autocast_enabled(_dt)
+                and torch.get_autocast_dtype(_dt) == torch.bfloat16
             )
             if autocast_bf16 or self.embedding.weight.dtype == torch.bfloat16:
                 x = x.to(torch.bfloat16)
@@ -293,7 +341,7 @@ class QuotaDynamicCompressor1M(nn.Module):
 
     def make_allocation(self, quota: Tensor, n_tokens: int,
                         dense: bool = False) -> DualDynamicWeights | Tensor:
-        cumulative = torch.cumsum(quota, dim=-1)
+        cumulative = cumsum_dev(quota, dim=-1)
         indices, raw = self._three_neighbours(cumulative, n_tokens)
         bsz, length = cumulative.shape
         denominator = cumulative.new_zeros((bsz, n_tokens))
@@ -438,9 +486,9 @@ class QuotaDynamicCompressor1M(nn.Module):
             # encoder entirely in this mode.
             z, allocation, b_quota = self._forward_grid(hidden_pos, n_tokens, None)
             return (z, allocation, b_quota, b_quota,
-                    b_quota.flip(1).to(hidden_rc.dtype))
+                    _flip_align(b_quota, 1).to(hidden_rc.dtype))
         scores_pos = self.allocation_scores(hidden_pos)
-        scores_rc_aligned = self.allocation_scores(hidden_rc).flip(1)
+        scores_rc_aligned = _flip_align(self.allocation_scores(hidden_rc), 1)
         if independent_normalization:
             # Dual-independent: normalize each strand to the full budget
             # before averaging. This is deliberately different from the
@@ -470,7 +518,7 @@ class QuotaDynamicCompressor1M(nn.Module):
             allocation,
             joint_quota.to(hidden_pos.dtype),
             self.scores_to_quota(scores_pos, n_tokens).to(hidden_pos.dtype),
-            self.scores_to_quota(scores_rc_aligned, n_tokens).flip(1).to(hidden_rc.dtype),
+            _flip_align(self.scores_to_quota(scores_rc_aligned, n_tokens), 1).to(hidden_rc.dtype),
         )
 
     def score_quota(self, hidden: Tensor) -> Tensor:
@@ -561,8 +609,13 @@ class SparseMoE(nn.Module):
             token_idx, slot = torch.where(selected_experts == expert_idx)
             if token_idx.numel() == 0:
                 continue
-            expert_output = expert(flat[token_idx])
-            expert_output = expert_output * routing_weights[token_idx, slot].to(expert_output.dtype).unsqueeze(-1)
+            # SDAA: 1-D index_select 的 backward 在源长度 > ~2.7e4 时返回全零
+            # 梯度（静默），会让 router 完全不学；gather 前向等价且反向正确。
+            expert_input = flat.gather(
+                0, token_idx.unsqueeze(-1).expand(-1, flat.shape[-1]))
+            expert_output = expert(expert_input)
+            _w = routing_weights.gather(0, token_idx.unsqueeze(-1)).squeeze(-1)
+            expert_output = expert_output * _w.to(expert_output.dtype).unsqueeze(-1)
             # The expert matmul may be autocast to BF16 while ``flat`` (and
             # therefore the accumulation buffer) remains FP32.  Accumulate in
             # the buffer dtype so mixed-precision training works correctly.
@@ -638,7 +691,7 @@ class RotarySelfAttentionBlock(nn.Module):
         v = v.view(bsz, length, self.nhead, self.head_dim).transpose(1, 2)
         dropout_p = self.dropout.p if self.training else 0.0
         if self.force_flash_attention:
-            if q.device.type != "cuda":
+            if q.device.type not in ("cuda", "sdaa"):
                 raise RuntimeError(
                     "VeriComp is configured with force_flash_attention=True, "
                     "but the input is not on CUDA."
@@ -849,7 +902,7 @@ class VeriCompPretrainModel(nn.Module):
             self.short_sequence_dense_dispatch
             and self.training
             and not self.config.activation_checkpointing
-            and input_ids_pos.device.type == "cuda"
+            and input_ids_pos.device.type in ("cuda", "sdaa")
             and input_ids_pos.shape[1] <= 2048
             and input_ids_pos.numel() <= 8192
         )

@@ -14,6 +14,7 @@ import inspect
 from importlib import import_module
 from pathlib import Path
 
+import torch
 from torch import nn
 
 from .causal_modeling import CausalVeriCompNextTokenModel
@@ -24,12 +25,22 @@ from .modeling import VeriCompPretrainModel
 _COMPLEMENT_IDS = None
 
 
+_REV_CACHE = {}
+
+
 def reverse_complement_ids(input_ids):
     """Build the reverse-complement token sequence from A/C/G/T/N ids."""
     global _COMPLEMENT_IDS
     if _COMPLEMENT_IDS is None or _COMPLEMENT_IDS.device != input_ids.device:
         _COMPLEMENT_IDS = input_ids.new_tensor([3, 2, 1, 0, 4, 5])
-    return _COMPLEMENT_IDS[input_ids.flip(dims=[-1])]
+    n = input_ids.shape[-1]
+    key = (n, str(input_ids.device))
+    rev = _REV_CACHE.get(key)
+    if rev is None:
+        rev = torch.arange(n - 1, -1, -1, device=input_ids.device, dtype=torch.long)
+        _REV_CACHE[key] = rev
+    # torch_sdaa 无 flip kernel（会静默回退 CPU）；index_select 全程 on-device
+    return _COMPLEMENT_IDS[input_ids.index_select(-1, rev)]
 
 
 def extract_feature(backbone, input_ids, feature: str, *, dual_strand: bool = False):

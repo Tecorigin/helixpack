@@ -179,7 +179,8 @@ def evaluate(model, loader, device, *, threshold: float | None = None,
         for batch in loader:
             input_ids = batch["input_ids"].to(device, non_blocking=True)
             labels = batch["labels"].to(device, non_blocking=True)
-            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            with torch.autocast(device_type=device.type, dtype=torch.bfloat16,
+                                enabled=device.type in ("cuda", "sdaa")):
                 output = model(input_ids, labels)
             total_loss += float(output["loss"].float().item()) * labels.numel()
             labels_all.append(labels.cpu().numpy())
@@ -198,6 +199,10 @@ def train_task(args, *, task_family: str, dataset_loader):
         raise RuntimeError(f"{task_family} downstream evaluation requires CUDA")
     random.seed(args.seed); np.random.seed(args.seed); torch.manual_seed(args.seed)
     device = torch.device(args.device)
+    # SDAA 多逻辑核组：必须把「当前设备」设成同一核组，否则 kernel workspace
+    # 落在默认设备 0 上，非 0 核组会读到脏内存（前几步数值偏移、随后 NaN）。
+    if device.type == "sdaa" and device.index is not None:
+        torch.sdaa.set_device(device.index)
     train_ds, valid_ds, test_ds, spec = dataset_loader(
         args.data_root, args.dataset, args.fold,
         args.max_train_records, args.max_valid_records, args.max_test_records,
@@ -231,7 +236,7 @@ def train_task(args, *, task_family: str, dataset_loader):
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(
         params, lr=args.lr, weight_decay=args.weight_decay,
-        fused=(device.type == "cuda"),
+        fused=(device.type in ("cuda", "sdaa")),
     )
     total_updates = args.epochs * max(1, len(loaders["train"]))
     if args.scheduler == "plateau":
@@ -290,8 +295,8 @@ def train_task(args, *, task_family: str, dataset_loader):
             "runtime": {
                 "device": str(device),
                 "torch_version": torch.__version__,
-                "cuda_device": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
-                "autocast": "bfloat16" if device.type == "cuda" else "disabled",
+                "cuda_device": str(device) if device.type in ("cuda", "sdaa") else None,
+                "autocast": "bfloat16" if device.type in ("cuda", "sdaa") else "disabled",
             },
         },
     )
@@ -310,7 +315,8 @@ def train_task(args, *, task_family: str, dataset_loader):
         for batch_index, batch in enumerate(loaders["train"], start=1):
             input_ids = batch["input_ids"].to(device, non_blocking=True)
             labels = batch["labels"].to(device, non_blocking=True)
-            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            with torch.autocast(device_type=device.type, dtype=torch.bfloat16,
+                                enabled=device.type in ("cuda", "sdaa")):
                 output = model(input_ids, labels)
             output["loss"].backward()
             torch.nn.utils.clip_grad_norm_(params, args.max_grad_norm)
