@@ -99,27 +99,38 @@ MoE 分派改在 equality mask 上 `nonzero()` 取索引（仍有一次很小的
 实测 SDAA 上用**多进程**没问题：NT/GB 的定稿跑法都是 `--num-workers 6`（见 §5），全程正常完成。
 早期文档里写的「建议 `num-workers 0`、不开 pin_memory」是排查期的保守说法，**不是定稿口径**；只有在遇到卡死/数据错位时才降到 0 做对照。
 
-## 4. 数值调优开关（`vericomp/sdaa_tuning.py`）
+## 4. 数值适配：只保留一条有效路径（`vericomp/sdaa_tuning.py`）
 
-| env | 默认 | 作用 | 何时开 |
+默认训练走 **AMP + bf16**，不是 fp16。但 NT 组蛋白家族与 GB 三个长序列任务在纯 bf16 下会系统性偏低，
+实测**唯一有效**的修法是下面这一对（必须成对用）：
+
+| env | 默认 | 作用 | 为什么成对 |
 |---|---|---|---|
-| `VERICOMP_BB_FP32` | 0 | encoder / compressor 段 `autocast(enabled=False)` 走 fp32 | **GB 三个难任务、NT 组蛋白家族**（最有效） |
-| `VERICOMP_ATTN_BF16` | 0 | attention 前把 q/k/v 转 bf16 | 开了 `BB_FP32` 但 `force_flash=True` 时必须配（flash 只吃半精度） |
-| `VERICOMP_ALLOC_FP32` | 0 | `allocation_scores` / `scores_to_quota` 走 fp32 | 该段有除法 + `clamp_min(1e-8)` 归一化，bf16 下易失精度 |
-| `VERICOMP_SDPA_MATH` | 0 | SDPA 强制 `SDPBackend.MATH` | **只做正确性基准**，日常不开（O(n²)，长序列极慢） |
-| `VERICOMP_GRAD_SCALER` | 0 | 仅在 sdaa 上启用 GradScaler | 见 §3.7，默认不用 |
-| `VERICOMP_GS_INIT_SCALE` | 0 | GradScaler 初始 scale | NT 组蛋白家族的修复手段，取 **1048576（2^20）** |
-| `VERICOMP_GS_KEEP_SCALE` | 0 | 每步 update 后把 scale 抬回初值 | 与上一条配套 |
-| `VERICOMP_GS_FLOOR` | 0 | scale 下限 | 同上 |
-| `VERICOMP_ADAMW_NO_FOREACH` | 0 | `foreach=False` | `fused` 与 `foreach` 互斥；只在需要关掉 fused 时用 |
-| `TORCH_SDAA_BF16_CLIP` | 未设 | bf16 内部走 fp16 内核、>65504 会 inf，此项做 clip | 出现 inf/跳步时开 |
-| `TORCH_SDAA_CONV2D_BACKWARD_USE_FP32` | 未设 | conv 反向走 fp32 | NT H3K4me3 需要 |
-| `TORCH_SDAA_FUSED_ATTN_HIGHPREC` | 未设 | fused attention 高精度实现 | attention 段数值不稳时，比整段退 MATH 划算得多 |
+| `VERICOMP_BB_FP32` | 0 | encoder + compressor 段 `autocast(enabled=False)` 走 fp32 | 这两段没有 attention，可安全转 fp32；这是**主修复** |
+| `VERICOMP_ATTN_BF16` | 0 | attention 前把 q/k/v 降回 bf16 | 所有入口硬编码 `force_flash_attention=True`，flash 只吃 fp16/bf16；主干转 fp32 后不降回来会直接抛错 |
 
-实现方式：`bb_fp32_section` / `alloc_fp32_section` 是方法级装饰器，未开启时**直接返回原函数**（零开销）；`make_grad_scaler()` 非 sdaa 或未开启时返回 `None`，训练循环完全等价原路径。
+**实测效果**
 
-> 这类 `TORCH_SDAA_*` 开关是**看有没有设**（`enabled_if_setenv`），不是看值——不能写 `=0` 来关，只能 unset。
+| 任务 | 指标 | 纯 bf16 | 主干 FP32 | CUDA | 改善 |
+|---|---|---:|---:|---:|---|
+| NT H3K36me3 | mcc | 0.346 | **0.5788** | 0.6157 | −0.269 → −0.037 |
+| NT H3K9ac | mcc | 0.5723 | **0.6029** | 0.6167 | −4.44 → −1.4 分 |
+| GB human_enhancers_ensembl | mcc | 0.4616 | **0.7847** | 0.7886 | −0.327 → −0.004 |
+| GB human_ocr_ensembl | acc | 0.5673 | **0.7885** | 0.7920 | −0.225 → −0.004 |
+| GB human_ensembl_regulatory | acc | 发散 | **0.8733** | 0.8793 | → −0.006 |
 
+**已试过并移除的开关**（端到端无收益，别再重复踩）
+
+| 曾用开关 | 结论 |
+|---|---|
+| `VERICOMP_ALLOC_FP32` | 压缩器 allocation 段 fp32，实测无效 |
+| `VERICOMP_CUMSUM_MATMUL` | 精确 cumsum，实测无效 |
+| `VERICOMP_SDPA_MATH` | SDPA 固定 MATH 后端；效果混合且 O(n²) 极慢，只适合做正确性基准 |
+| `VERICOMP_GS_INIT_SCALE` / `GS_KEEP_SCALE` / `GS_FLOOR` | 2^20 能修回 NT 组蛋白家族，但与主干 FP32 是**二选一的替代路线**；bf16 下 GradScaler 本就非标准用法，已整体移除 |
+| `VERICOMP_ADAMW_NO_FOREACH` | 无证据有效 |
+| `VERICOMP_MOE_FP32` | 原仓库即死开关（只声明未接线），未移植 |
+
+> 保留的两个开关默认都关；关闭时装饰器直接返回原函数、`attn_dtype` 原样返回，CUDA 路径逐字等价。
 ## 5. 最终配方与命令
 
 ### 5.1 公共配方（NT / GB）
@@ -155,9 +166,7 @@ python -m finetune.NT.nt \
 组蛋白家族（需要修精度时）加：
 
 ```bash
-VERICOMP_GS_INIT_SCALE=1048576 VERICOMP_GS_KEEP_SCALE=1    # 路线 A
-# 或
-VERICOMP_BB_FP32=1 VERICOMP_ATTN_BF16=1                    # 路线 B
+VERICOMP_BB_FP32=1 VERICOMP_ATTN_BF16=1    # 主干 fp32 + attention 段降 bf16
 ```
 
 ### 5.3 GB

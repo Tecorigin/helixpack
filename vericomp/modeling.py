@@ -16,12 +16,7 @@ from torch import Tensor, nn
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from .sdaa_tuning import (
-    SDPA_MATH,
-    alloc_fp32_section,
-    attn_dtype,
-    bb_fp32_section,
-)
+from .sdaa_tuning import attn_dtype, bb_fp32_section
 from torch.utils.checkpoint import checkpoint as activation_checkpoint
 from mamba_ssm import Mamba2
 
@@ -308,7 +303,6 @@ class QuotaDynamicCompressor1M(nn.Module):
         boundary = self.boundary_scores(hidden)
         return learned * (1.0 + self.boundary_router_weight * boundary)
 
-    @alloc_fp32_section
     def allocation_scores(self, hidden: Tensor) -> Tensor:
         """Return content-dependent or uniform allocation evidence.
 
@@ -328,7 +322,6 @@ class QuotaDynamicCompressor1M(nn.Module):
             return hidden.new_ones(hidden.shape[:2])
         return self.importance_scores(hidden)
 
-    @alloc_fp32_section
     def scores_to_quota(self, scores: Tensor, n_tokens: int) -> Tensor:
         scores = scores.float()
         return scores / scores.sum(dim=-1, keepdim=True).clamp_min(torch.finfo(scores.dtype).eps) * n_tokens
@@ -702,10 +695,9 @@ class RotarySelfAttentionBlock(nn.Module):
         k = self._rope(k.view(bsz, length, self.nhead, self.head_dim).transpose(1, 2), rotary_cache)
         v = v.view(bsz, length, self.nhead, self.head_dim).transpose(1, 2)
         dropout_p = self.dropout.p if self.training else 0.0
-        # VERICOMP_ATTN_BF16: global fp32 makes flash unhappy, so this
-        # section is cast back to bf16 explicitly.
+        # 主干 fp32 时 flash 只吃半精度，这里把 attention 段降回 bf16。
         q, k, v = attn_dtype(q, k, v)
-        if self.force_flash_attention and not SDPA_MATH:
+        if self.force_flash_attention:
             if q.device.type not in ("cuda", "sdaa"):
                 raise RuntimeError(
                     "VeriComp is configured with force_flash_attention=True, "
@@ -720,14 +712,6 @@ class RotarySelfAttentionBlock(nn.Module):
             # the shape, dtype, GPU, or build is unsupported, PyTorch raises
             # instead of silently falling back to math attention.
             with sdpa_kernel(backends=[SDPBackend.FLASH_ATTENTION]):
-                attn = F.scaled_dot_product_attention(
-                    q, k, v, dropout_p=dropout_p,
-                    is_causal=self.causal_attention,
-                )
-        elif SDPA_MATH:
-            # VERICOMP_SDPA_MATH: pure-math fallback for backends that
-            # degrade or fail on some shapes under SDAA.
-            with sdpa_kernel([SDPBackend.MATH]):
                 attn = F.scaled_dot_product_attention(
                     q, k, v, dropout_p=dropout_p,
                     is_causal=self.causal_attention,
