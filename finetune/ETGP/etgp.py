@@ -104,6 +104,10 @@ def main():
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = torch.device(args.device)
+    # SDAA：把"当前设备"设到目标逻辑核组，否则 kernel workspace 落在 0 号核组，
+    # 非 0 核组会读到脏内存（前几步数值偏移，随后 NaN）。
+    if device.type == "sdaa" and device.index is not None:
+        torch.sdaa.set_device(device.index)
 
     datasets = {
         subset: ETGPDataset(
@@ -143,7 +147,7 @@ def main():
     trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
     optimizer = torch.optim.AdamW(
         trainable, lr=args.lr, weight_decay=args.weight_decay,
-        fused=(device.type == "cuda"),
+        fused=(device.type in ("cuda", "sdaa")),
     )
     scheduler = torch.optim.lr_scheduler.LinearLR(
         optimizer,
@@ -190,8 +194,8 @@ def main():
             "runtime": {
                 "device": str(device),
                 "torch_version": torch.__version__,
-                "cuda_device": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
-                "autocast": "bfloat16" if device.type == "cuda" else "disabled",
+                "cuda_device": str(device) if device.type in ("cuda", "sdaa") else None,
+                "autocast": "bfloat16" if device.type in ("cuda", "sdaa") else "disabled",
             },
         },
     )

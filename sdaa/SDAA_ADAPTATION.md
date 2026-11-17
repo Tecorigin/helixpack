@@ -42,8 +42,20 @@
 1. **选择性导入** `ops/selective_scan_interface.py`：`import selective_scan_cuda` → `try/except`。Mamba1 的 CUDA extension 在 SDAA 上不存在，而 HelixPack 只用 Mamba2，不需要它。
 2. **后端抽象** `utils/torch.py`：新增 `get_device_backend()` / `device_backend` / `get_sm_count()`。SDAA 没有 SM 概念，`get_sm_count()` 返回 108（与硬件 CTA 上限对齐）。
 3. **triton wrapper 后端化**：11 个 triton kernel wrapper 中 `torch.cuda.*` → `device_backend.*`（共 47 处），`get_device_properties(...).multi_processor_count` → `get_sm_count(...)`。
-4. **LDM 容量限制** `ops/triton/ssd_*`：chunk scan / state kernel 的 fp32 tile（128×128 = 64 KB、128×256 = 128 KB）超过 SDAA **单次 LDM malloc 上限（约 64 KB）**，把所有 autotune 配置的 `BLOCK_SIZE_M/N ≤ 64`、`num_stages=2`。
-5. **混合精度类型** `ops/triton/ssd_combined.py`（backward，约 933 行）：`F.linear(dout, outproj_weight.t())` 补 `.to(dout.dtype)`——SDAA TecoBLAS **不支持 bf16 × fp32 混合**。
+4. **LDM 容量限制** `ops/triton/ssd_*`：fp32 tile 占用 LDM = `BLOCK_M × BLOCK_N × 4B`，128×128 = 64 KB、128×256 = 128 KB，而 SDAA **单次 LDM malloc 上限约 64 KB**（总容量虽有 1 MB）。因此 `ssd_chunk_scan.py:35-42`、`ssd_bmm.py:25-26` 的 autotune 配置全部压到 `BLOCK_SIZE_M/N ≤ 64`、`BLOCK_SIZE_K=32`、`num_stages=2`。
+   > `ssd_state_passing.py:21-25` 保留 `BLOCK_SIZE` 64~1024——它的 BLOCK_SIZE 是**一维**的（1024×4B = 4 KB），不超标，无需改。
+5. **bf16 × fp32 的 out-proj**（SDAA TecoBLAS 不支持该混合 GEMM）：
+   - 前向统一 dtype：`ops/triton/ssd_combined.py:891-900`
+     ```python
+     out, outproj_weight = out.to(dtype), outproj_weight.to(dtype)
+     out = F.linear(out, outproj_weight, outproj_bias)
+     ```
+   - 反向按需走 fp32：新增 `ops/outproj_bwd_fp32.py`，由 `MAMBA_OUTPROJ_BWD_FP32` 控制，**默认 0（关）**
+     ```python
+     def outproj_bwd_fp32_enabled(x):
+         return x.device.type == "sdaa" and os.environ.get("MAMBA_OUTPROJ_BWD_FP32", "0") == "1"
+     ```
+   - 原因：autocast 下激活是 bf16、权重是 fp32，TecoBLAS 的 GEMM 要求两侧同 dtype。前向统一 dtype 即可；反向单独做成 opt-in 模块，保证 CUDA 侧行为一字不变。
 
 > **教训 1**：不能 monkey-patch `torch.cuda = torch.sdaa`。会破坏 torch 内部 `_CudaDeviceProperties`，报错位置离现场极远。必须改 mamba_ssm 内部的 backend 变量。
 > **教训 2**：`ldm malloc failed` 是 **SIGABRT**（运行时直接 abort），不是 Python 异常，`try/except` 抓不到，只能靠调小 tile。
@@ -141,6 +153,32 @@ def _gs_update_with_floor(scaler):
 ### 3.8 DataLoader 口径
 
 SDAA 上建议 `--num-workers 0` 且不开 `pin_memory`：多进程 DataLoader + pin_memory 在 torch_sdaa 下会与 TCCL/host 侧拷贝互相干扰，偶发卡死或数据错位。
+
+### 3.9 ETGP（`finetune/ETGP/etgp.py` + 它复用的 `finetune/eQTL/eqtl.py:run_epoch`）
+
+ETGP 的训练循环 `run_epoch` 是从 eQTL 复用过来的，所以适配点分散在两个文件：
+
+| 位置 | 改动 |
+|---|---|
+| `finetune/ETGP/etgp.py`（device 解析后） | 加 `torch.sdaa.set_device(device.index)` |
+| `finetune/ETGP/etgp.py` optimizer | `fused=(device.type == "cuda")` → `in ("cuda", "sdaa")` |
+| `finetune/ETGP/etgp.py` runtime 元信息 | `get_device_name` → `str(device)`，autocast 标记同判定 |
+| `finetune/eQTL/eqtl.py:run_epoch` | `autocast(device_type="cuda")` → `device_type=device.type`，`enabled` 放开 sdaa |
+| `finetune/eQTL/eqtl.py` optimizer / 元信息 / gpu_name | 同上模式 |
+
+> 注意：改 `eqtl.py:run_epoch` 会同时影响 eQTL，但因为 `in ("cuda","sdaa")` 对 cuda 恒为真，**CUDA 侧行为完全不变**。
+
+### 3.10 冒烟验证结果（SDAA，13 机）
+
+判据不用「单 batch 无 NaN」，而是走完整训练路径：前反向 + 梯度裁剪 + Adam 更新 + 周期评测。
+
+| 入口 | 配置 | 结果 |
+|---|---|---|
+| **NT** | L 默认, B=4, 3 step, H3K79me3 | ✅ train loss 0.6885 / valid acc 0.594 / F1 0.745 |
+| **GB** | L 默认, B=4, 3 step, dummy_mouse_enhancers_ensembl fold0 | ✅ train loss 0.6774 / valid acc 1.0（单类样本，mcc/f1 为 0 属预期） |
+| **ETGP** | L=1024, B=2, 3 step, CRISPRi_EPI_K562_hg19 | ✅ valid AUROC 0.678 / AUPRC 0.481 |
+
+数据与权重直接引用 `VeriComp-Release` 下的既有资产（未搬运、未修改）。
 
 ## 4. 性能实测
 

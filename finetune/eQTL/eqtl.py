@@ -202,8 +202,8 @@ def run_epoch(model, loader, device, *, optimizer=None, grad_accumulation=1,
             batch_step = local_batch_step
         input_ids = batch["input_ids"].to(device, non_blocking=True)
         labels = batch["labels"].to(device, non_blocking=True)
-        with torch.autocast(device_type="cuda", dtype=torch.bfloat16,
-                            enabled=device.type == "cuda"):
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16,
+                            enabled=device.type in ("cuda", "sdaa")):
             output = model(input_ids, labels)
             loss = output["loss"]
         if training:
@@ -412,7 +412,7 @@ def main():
     optimizer = torch.optim.AdamW(
         trainable, lr=args.lr, weight_decay=args.weight_decay,
         betas=(args.beta1, args.beta2),
-        fused=(device.type == "cuda"),
+        fused=(device.type in ("cuda", "sdaa")),
     )
     steps_per_epoch = max(
         1, (len(loaders["train"]) + args.grad_accumulation - 1) // args.grad_accumulation
@@ -465,8 +465,8 @@ def main():
             "runtime": {
                 "device": str(device),
                 "torch_version": torch.__version__,
-                "cuda_device": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
-                "autocast": "bfloat16" if device.type == "cuda" else "disabled",
+                "cuda_device": str(device) if device.type in ("cuda", "sdaa") else None,
+                "autocast": "bfloat16" if device.type in ("cuda", "sdaa") else "disabled",
             },
         },
     )
@@ -551,7 +551,7 @@ def main():
                 "samples_per_second": train_metrics["examples"] / elapsed,
                 "examples_processed": train_metrics["examples"],
                 "visible_gpu": os.environ.get("CUDA_VISIBLE_DEVICES"),
-                "gpu_name": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
+                "gpu_name": str(device) if device.type in ("cuda", "sdaa") else None,
                 "timing_scope": (
                     "starts before iterating the training DataLoader; includes batch fetching and "
                     "first-use CUDA/kernel overhead, forward/backward, optimizer updates, and the "
