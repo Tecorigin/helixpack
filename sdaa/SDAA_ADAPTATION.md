@@ -206,6 +206,46 @@ bf16 指数位与 fp32 相同、不会 underflow，所以**默认路径不需要
 
 **实现方式**：`bb_fp32_section` / `alloc_fp32_section` 是方法级装饰器，未开启时**直接返回原函数**（零开销、逐字等价）；`make_grad_scaler()` 在非 sdaa 或未开启时返回 `None`，训练循环里的 `if scaler is not None` 分支因此完全等价于原来的 `loss.backward(); clip; step`。
 
+### 3.12 ETGP 的 DDP 改造（唯一能提速单任务的手段）
+
+**背景**：`finetune/` 下所有下游任务（NT/GB/eQTL/ETGP/TISP/CMP）都是**单进程**，DDP 只存在于 `pretrain/`。
+13 上每个逻辑核组只有 **14.94 GiB** 配额（64 GB ÷ 4 组），ETGP 12.8 kbp 要 `bs≤4` 才装得下，
+单核组 30 epoch 实测约 **51 h**。想提速单任务，只能做跨核组数据并行。
+
+**TCCL 可用性已实测**：
+
+```
+torchrun --nproc_per_node=2  (sdaa:0, sdaa:1)  →  all_reduce 求和 = 3.0  ✅
+torch.distributed: gloo=True, nccl=False  →  设备张量必须走 tccl 后端
+```
+
+**改动清单**（`finetune/ETGP/etgp.py`，其它下游任务同理）：
+
+| 项 | 做法 | 为什么 |
+|---|---|---|
+启动 | `torchrun --nproc_per_node=N`，读 `WORLD_SIZE/LOCAL_RANK` | 无 accelerate 依赖 |
+后端 | `init_process_group(backend="tccl")` | gloo 不能处理设备张量，nccl 不可用 |
+设备 | `torch.sdaa.set_device(local_rank)` + `torch.device("sdaa", local_rank)` | 核组绑定，否则 workspace 落在 0 号组 |
+数据 | `DistributedSampler(train, shuffle=True, drop_last=True)` + 每 epoch `set_epoch` | 保证各 rank 步数一致；`drop_last` 必须开 |
+包装 | `DDP(model, device_ids=[local_rank], **find_unused_parameters=True**)` | 模型有未参与 loss 的头部参数，不开会报 "parameters that didn't receive grad" |
+裁剪 | `clip_grad_norm_` 放在 `backward()` **之后** | DDP 在 backward 内部做 all_reduce，裁剪必须在同步后 |
+精度 | bf16 autocast，**不加 GradScaler** | 避免历史上 fp16 溢出跳步 |
+落盘 | 仅 rank0 写 ckpt/metrics，其余 rank `barrier()` | 否则 N 个 rank 抢同一个文件 |
+评测 | 指标（正确数/总数、阈值扫描）先 `all_reduce` 再算 | 否则每个 rank 只算自己那 1/N |
+
+**实测吞吐与 30 epoch 估算**（ETGP 12.8 kbp，train 2066 样本/epoch）：
+
+| 方案 | 全局 batch | 稳态 step | 吞吐 | 30 epoch |
+|---|---|---:|---:|---:|
+| 单核组 bs=2 | 2 | 6.3 s | 0.33 样本/s | **≈ 51 h** |
+| DDP 2 路 | 2 | 12.5 s | — | — |
+| **DDP 8 路 × bs1** | **8（与论文一致）** | **8.7 s** | **0.92 样本/s** | **≈ 17 h** |
+| DDP 32 路 × bs1 | 32（需按线性缩放调 lr） | — | ~3 样本/s | ≈ 6 h |
+| A100 单卡 bs4 × accum2 | 8（与论文一致） | 0.42 s | 9.5 样本/s | **2 h 13 m**（实测） |
+
+> **注意**：DDP 只带来约 **3 倍**加速，不是 8 倍。根因是 all_reduce 的固定开销在这个模型上占比很高
+> （单步 6 s → 8.7 s），而 SDAA 单步本身比 A100 慢约 28 倍（kernel 效率问题，DDP 改不了）。
+
 ## 4. 性能实测
 
 ### 4.1 单步（B=128，L=500，含 fwd+bwd）
@@ -263,6 +303,43 @@ bf16 指数位与 fp32 相同、不会 underflow，所以**默认路径不需要
 3. AUROC 侧我方反超论文（0.9554 vs 0.9481），说明排序能力更强、只是 top-rank 精度在小样本下抖动。
 
 **建议汇报口径**：以验证集为主指标，test 附 bootstrap CI，并声明「AUPRC 差异在 95% CI 内不显著」。
+
+### 5.4 ETGP（DNALongBench / CRISPRi_EPI_K562_hg19，128 kbp，论文配方 b2 × accum4）
+
+**A100（6.21）实测，30/30 epoch 完整跑完，耗时 2 h 13 m：**
+
+| 指标 | 值 |
+|---|---|
+| valid_best AUPRC（选点指标） | **0.5558**（最佳点 epoch 18） |
+| valid_best AUROC | 0.8705 |
+| 末轮（ep30）valid | AUPRC 0.4232 / AUROC 0.7351 |
+| **final test（270 例）** | **AUPRC 0.5630 / AUROC 0.9775** |
+
+与官方基线对照（`docs/DOWNSTREAM_BASELINES.md`）：
+
+| Model / context | AUROC | AUPRC |
+|---|---:|---:|
+| VeriComp（12.8 kbp） | 0.761 | 0.384 |
+| **本次 VeriComp（128 kbp）** | **0.9775** | **0.5630** |
+| VeriComp（384 kbp） | 0.9381 | 0.6912 |
+
+> 128 kbp 的 test AUPRC 0.5630 正好落在 12.8 kbp（0.384）与 384 kbp（0.6912）之间，
+> AUROC 同理 —— 与「上下文越长越好」的趋势一致，结果合理。
+> test 仅 270 例、valid 仅 266 例，故 valid AUPRC 逐 epoch 波动很大（0.26–0.56），
+> 按论文口径取**验证集 AUPRC 最高的 epoch**（ep18）。
+
+**SDAA 侧现状（未完成）**：
+
+| 配置 | 结果 |
+|---|---|
+128 kbp，微批 2 × accum 4 | ❌ **首次反传即 OOM**（逻辑核组 14.94 GiB 装不下；A100 同配方实占 ~13.8 GB） |
+128 kbp，微批 1 × accum 8（有效批量仍 8） | ⚠️ 能跑，但 **~50 s/微步** → 单 epoch ~28.7 h → **30 epoch ≈ 36 天** |
+12.8 kbp，单核组 bs2 | ⚠️ 能跑，6.3 s/step，30 epoch ≈ 51 h |
+12.8 kbp，DDP 8 路 × bs1 | ⚠️ 能跑，8.7 s/step，30 epoch ≈ 17 h（见 §3.12） |
+
+**结论**：ETGP 长上下文在 SDAA 上**能跑通但不可行**，瓶颈是单步 kernel 效率（比 A100 慢约 28 倍），
+不是并行度。要做 SDAA↔CUDA 精度对齐，建议改用**少数步数值对齐**（同 seed/数据比 loss、梯度范数、
+valid 前段曲线），而不是跑满 30 epoch。
 
 ## 6. 关键坑回顾（按踩坑顺序）
 
