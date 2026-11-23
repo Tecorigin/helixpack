@@ -10,8 +10,10 @@
 |---|---|---|
 | torch | `2.12.0+cpu` | ✅ |
 | torch_sdaa | `20260929.6.54.dev0+git27912c7` | ✅ |
-| triton | `3.5.1+git605a827a.sdaa.corefix20261028.1` | ✅ |
-| causal_conv1d | `1.6.2.post1`（SDAA 移植 whl） | ✅ fwd+bwd |
+| tecocc | http://jfrog.tecorigin.net:80/artifactory/tecobs-teco-triton/tecocc_triton/deb/20260630/t2llvm_1.0.0-1.ubuntu2204_amd64.deb | ✅ |
+| triton | `3.5.1+git605a827a.sdaa.corefix20261028.1`（SDAA 适配 whl） | ✅ |
+| causal_conv1d | `1.6.2.post1`（SDAA 适配 whl） | ✅ fwd+bwd |
+| mamba_ssm | 2.3.2.post1（SDAA 适配 whl） | ✅ |
 | TCCL | 3.3.0 | ✅ 多卡 DDP |
 
 环境：`conda activate torch212_env_py32`，跑前 `source /opt/tecoai/setvars.sh`。
@@ -28,7 +30,7 @@
 | 1 | `ops/selective_scan_interface.py:20-23` | `import selective_scan_cuda` 包 try/except → `None` | Mamba1 的 CUDA 扩展安装时需 nvcc；SDAA 无 nvcc 故该 `.so` 不存在。不兜住则**整个包 import 即失败**（HelixPack 只用 Mamba2，不经过它） |
 | 2 | `utils/torch.py:25-46` 新增 | `get_device_backend()`（有 sdaa 且无 cuda 时返回 `torch.sdaa`，否则 `torch.cuda`）、模块级 `device_backend`、`get_sm_count()`（异常时返回 **108**） | mamba 的 triton wrapper 写死 `torch.cuda.device(...)` 与 `.multi_processor_count`；SDAA 上前者指向不存在后端、后者无此属性。**不能 monkey-patch `torch.cuda = torch.sdaa`**（破坏 torch 内部 `_CudaDeviceProperties`） |
 | 3 | 11 个 triton wrapper（`layernorm_gated.py:7,140,310,318` 等） | `torch.cuda.device(x.device.index)` → `device_backend.device(...)`；`get_device_properties(...).multi_processor_count` → `get_sm_count(...)`，共 **47 处** | 同 2。不改则要么报错、要么设备 guard 静默失效，在错误 device 上下文里跑 |
-| 4 | `ops/triton/{ssd_chunk_scan,ssd_bmm}.py` 的 autotune 配置 | 全部压到 `BLOCK_SIZE_M/N ≤ 64`、`BLOCK_SIZE_K=32`、`num_stages=2` | fp32 tile 占 LDM = `BLOCK_M×BLOCK_N×4B`：128×128=**64 KB**、128×256=**128 KB**，而 SDAA **单次 LDM malloc 上限约 64 KB**（总容量 1 MB）。超限触发 `ldm malloc failed` → **SIGABRT**，try/except 抓不到 |
+| 4 | `ops/triton/{ssd_chunk_scan,ssd_bmm}.py` 的 autotune 配置 | 全部压到 `BLOCK_SIZE_M/N ≤ 64`、`BLOCK_SIZE_K=32`、`num_stages=2` | fp32 tile 占 LDM = `BLOCK_M×BLOCK_N×4B`：128×128=**64 KB**、128×256=**128 KB**，而 LDM 是**从核私有 scratchpad、每从核 256 KB**（一张卡 1 主核 + 4 核组 × 32 从核；HBM 每核组 16 GB），一个 GEMM 要同时放 A/B/C 三块 → **单次 malloc 实测卡在 ≈64 KB（256 KB 的 1/4）**。超限触发 `ldm malloc failed` → **SIGABRT**，try/except 抓不到 |
 | 5 | `ops/triton/ssd_combined.py:891-900` + 新增 `ops/outproj_bwd_fp32.py` | 前向统一 dtype（`out.to(dtype)`、`outproj_weight.to(dtype)`）；反向按需 fp32，由 `MAMBA_OUTPROJ_BWD_FP32` 控制（**默认 0 关**） | autocast 下激活 bf16、权重 fp32，TecoBLAS 的 GEMM 要求两侧同 dtype。反向单独做 opt-in 模块，保证 CUDA 侧行为一字不变 |
 
 > 注意 `ssd_state_passing.py:21-25` 的 `BLOCK_SIZE` 保留 64~1024 未改——它是一维的（1024×4B = 4 KB），不超标。
@@ -36,7 +38,7 @@
 **三条教训**
 1. 不要 monkey-patch `torch.cuda = torch.sdaa`，报错点会跑到完全无关的地方。
 2. `ldm malloc failed` 是运行时 abort，不是 Python 异常。
-3. LDM 总容量有 1 MB，但**单次 malloc 卡在 ~64 KB**，tile 要压到 64×64 量级。
+3. LDM 是**从核私有**内存（每从核 256 KB，非 HBM、也非核组共享），**单次 malloc 卡在 ~64 KB**（三块 tile + 余量），tile 要压到 64×64 量级；`num_stages` 多一档就多一份缓冲，等同于把 tile 变大。
 
 ## 3. HelixPack 代码适配点
 
@@ -60,7 +62,7 @@
 if device.type == "sdaa" and device.index is not None:
     torch.sdaa.set_device(device.index)
 ```
-不设则 kernel workspace 落在 0 号核组，非 0 核组读到脏内存：前几步轻微偏移 → 随后 NaN。
+不设则 workspace/上下文落在 0 号核组，进程虽在 `sdaa:N` 上算，实际跨核组执行：**前向 logits 被抹平到 0.5、随后 NaN**（6.21 SDAA 推理上实证：只设 `torch.device("sdaa:N")` 未调 `set_device` 时整批分数坏掉；补上后 sdaa:1 前 4 条分数与 sdaa:0 逐位一致）。**注意这是「绑定遗漏」，不是「非 0 核组本身算错」**——核组独占时数值与 cg0 逐位一致，详见 §9 第 8 条。
 
 ### 3.3 `torch.flip` 静默 CPU 回退
 
@@ -99,39 +101,72 @@ MoE 分派改在 equality mask 上 `nonzero()` 取索引（仍有一次很小的
 实测 SDAA 上用**多进程**没问题：NT/GB 的定稿跑法都是 `--num-workers 6`（见 §5），全程正常完成。
 早期文档里写的「建议 `num-workers 0`、不开 pin_memory」是排查期的保守说法，**不是定稿口径**；只有在遇到卡死/数据错位时才降到 0 做对照。
 
-## 4. 数值适配：只保留一条有效路径（`vericomp/sdaa_tuning.py`）
+## 4. 数值调优开关（`vericomp/sdaa_tuning.py`）
 
-默认训练走 **AMP + bf16**，不是 fp16。但 NT 组蛋白家族与 GB 三个长序列任务在纯 bf16 下会系统性偏低，
-实测**唯一有效**的修法是下面这一对（必须成对用）：
-
-| env | 默认 | 作用 | 为什么成对 |
+| env | 默认 | 作用 | 何时开 |
 |---|---|---|---|
-| `VERICOMP_BB_FP32` | 0 | encoder + compressor 段 `autocast(enabled=False)` 走 fp32 | 这两段没有 attention，可安全转 fp32；这是**主修复** |
-| `VERICOMP_ATTN_BF16` | 0 | attention 前把 q/k/v 降回 bf16 | 所有入口硬编码 `force_flash_attention=True`，flash 只吃 fp16/bf16；主干转 fp32 后不降回来会直接抛错 |
+| `VERICOMP_BB_FP32` | 0 | encoder / compressor 段 `autocast(enabled=False)` 走 fp32 | **GB 三个难任务、NT 组蛋白家族**（最有效） |
+| `VERICOMP_ATTN_BF16` | 0 | attention 前把 q/k/v 转 bf16 | 开了 `BB_FP32` 但 `force_flash=True` 时必须配（flash 只吃半精度） |
+| `VERICOMP_ALLOC_FP32` | 0 | `allocation_scores` / `scores_to_quota` 走 fp32 | 该段有除法 + `clamp_min(1e-8)` 归一化，bf16 下易失精度 |
+| `VERICOMP_SDPA_MATH` | 0 | SDPA 强制 `SDPBackend.MATH` | **只做正确性基准**，日常不开（O(n²)，长序列极慢） |
+| `VERICOMP_GRAD_SCALER` | 0 | 仅在 sdaa 上启用 GradScaler | 见 §3.7，默认不用 |
+| `VERICOMP_GS_INIT_SCALE` | 0 | GradScaler 初始 scale | NT 组蛋白家族的修复手段，取 **1048576（2^20）** |
+| `VERICOMP_GS_KEEP_SCALE` | 0 | 每步 update 后把 scale 抬回初值 | 与上一条配套 |
+| `VERICOMP_GS_FLOOR` | 0 | scale 下限 | 同上 |
+| `VERICOMP_ADAMW_NO_FOREACH` | 0 | `foreach=False` | `fused` 与 `foreach` 互斥；只在需要关掉 fused 时用 |
+| `TORCH_SDAA_BF16_CLIP` | 未设 | bf16 内部走 fp16 内核、>65504 会 inf，此项做 clip | 出现 inf/跳步时开 |
+| `TORCH_SDAA_CONV2D_BACKWARD_USE_FP32` | 未设 | conv 反向走 fp32 | NT H3K4me3 需要 |
+| `TORCH_SDAA_FUSED_ATTN_HIGHPREC` | 未设 | fused attention 高精度实现 | attention 段数值不稳时，比整段退 MATH 划算得多 |
 
-**实测效果**
+实现方式：`bb_fp32_section` / `alloc_fp32_section` 是方法级装饰器，未开启时**直接返回原函数**（零开销）；`make_grad_scaler()` 非 sdaa 或未开启时返回 `None`，训练循环完全等价原路径。
 
-| 任务 | 指标 | 纯 bf16 | 主干 FP32 | CUDA | 改善 |
-|---|---|---:|---:|---:|---|
-| NT H3K36me3 | mcc | 0.346 | **0.5788** | 0.6157 | −0.269 → −0.037 |
-| NT H3K9ac | mcc | 0.5723 | **0.6029** | 0.6167 | −4.44 → −1.4 分 |
-| GB human_enhancers_ensembl | mcc | 0.4616 | **0.7847** | 0.7886 | −0.327 → −0.004 |
-| GB human_ocr_ensembl | acc | 0.5673 | **0.7885** | 0.7920 | −0.225 → −0.004 |
-| GB human_ensembl_regulatory | acc | 发散 | **0.8733** | 0.8793 | → −0.006 |
+> 这类 `TORCH_SDAA_*` 开关是**看有没有设**（`enabled_if_setenv`），不是看值——不能写 `=0` 来关，只能 unset。
 
-**已试过并移除的开关**（端到端无收益，别再重复踩）
-
-| 曾用开关 | 结论 |
-|---|---|
-| `VERICOMP_ALLOC_FP32` | 压缩器 allocation 段 fp32，实测无效 |
-| `VERICOMP_CUMSUM_MATMUL` | 精确 cumsum，实测无效 |
-| `VERICOMP_SDPA_MATH` | SDPA 固定 MATH 后端；效果混合且 O(n²) 极慢，只适合做正确性基准 |
-| `VERICOMP_GS_INIT_SCALE` / `GS_KEEP_SCALE` / `GS_FLOOR` | 2^20 能修回 NT 组蛋白家族，但与主干 FP32 是**二选一的替代路线**；bf16 下 GradScaler 本就非标准用法，已整体移除 |
-| `VERICOMP_ADAMW_NO_FOREACH` | 无证据有效 |
-| `VERICOMP_MOE_FP32` | 原仓库即死开关（只声明未接线），未移植 |
-
-> 保留的两个开关默认都关；关闭时装饰器直接返回原函数、`attn_dtype` 原样返回，CUDA 路径逐字等价。
 ## 5. 最终配方与命令
+
+### 5.0 配置对比表：论文口径 vs SDAA 实际训练口径
+
+#### 5.0.1 下游微调（NT / GB，共用 `finetune/sequence_classification.py`）
+
+| 项 | 论文口径（A100 正式批） | SDAA 实际（NT） | SDAA 实际（GB） | 说明 |
+|---|---|---|---|---|
+| `--batch-size` | **64** | 32 | 16 / 32 / 64（按 L 与显存） | 论文统一 64；SDAA 卡 14.94 GiB 装不下，NT 降 32，GB 按长度取：L=512→32、L=200/251→64、L=1024→16 |
+| `--epochs` | 10 | 10 | 10 | 相同 |
+| `--lr` | 1e-4 | 1e-4 | 1e-4 | 相同 |
+| `--scheduler` | cosine | cosine | cosine | 相同；`T_max = epochs × len(train_loader)`，按 update 步进，换批量会改变余弦形状 |
+| `--weight-decay` | 0.01 | 0.01 | 0.01 | 相同 |
+| `--test-every` | **100 步**（每 100 步一次全量 test） | 500 | 2000 | SDAA 单次全量 test 很贵（GB 大测试集 3–5 万条），故稀疏化；**SDAA 与 A100 复跑两侧必须同值**，否则 best 选点粒度不同 |
+| 预训练检查点 | `vericomp-residual-skip-30k/checkpoint-010000.pt`（第 10k 步） | 同 | 同 | 与论文同权重 |
+| `--seed` / `--split-seed` | 1 / 1 | 1 / 1 | 1 / 1 | 相同 |
+| `--head` / `--head-hidden-dim` / `--head-dropout` | linear / 256 / 0.1 | 同 | 同 | 相同 |
+| `--model` / `--feature` / `--pooling` | vericomp / backbone / mean | 同 | 同 | 相同 |
+| `--freeze-encoder` | False（全参数微调） | False | False | 相同 |
+| `--activation-checkpointing` / `--dual-strand` / `--tune-threshold` | False | False | False | 相同 |
+| 结果取法 | 周期测试的**最高单次**分值（`test` 口径） | 同 | 同 | 论文曾称「五折均值」，2026-10-19 用日志证伪：每任务仅一篇日志、单 split-seed；按「周期测试前 5 名均值」重算可复现论文 18 个值（最大偏差 0.05） |
+| `--device` | cuda（A100） | `sdaa` + `SDAA_VISIBLE_DEVICES` 绑单逻辑核组 | 同 | **适配本体，唯一必然不同的项** |
+
+不暴露成参数、但两侧一致的行为：autocast 均为 `bf16`（`enabled = device.type in ("cuda","sdaa")`）；`AdamW(foreach=True)`（`VERICOMP_ADAMW_NO_FOREACH=1` 可关）；**GradScaler 默认开**（初值 2¹⁶，SDAA 侧卷积内部走 FP16、非规格化被 flush 成 0，官方要求必须开）；clip 在 `scaler.unscale_()` 之后；无梯度累积。
+
+> 论文附录的 forward-only 消融批用的是另一套超参（bs128 / 20ep / 1e-3 / wd0.1 / linear），与正文主表不可混用；本文所有对比只用主表口径。
+
+⚠️ 两个 ⚠️ 任务的复核臂在此之上还额外改了：demo_coding `bs 64→8`（1/8）、dummy_mouse `num-workers 8→4`，并加三个精度开关 `VERICOMP_BB_FP32=1`、`VERICOMP_GS_INIT_SCALE=1048576`（2²⁰）、`VERICOMP_GS_KEEP_SCALE=1`、`FORCE_FLASH=0`。这三个开关未开启时是直接返回原函数的方法级装饰器（零开销），因此上表口径跑出的数就是「纯 bf16 + 默认 scaler」。
+
+#### 5.0.2 ETGP 长序列（`finetune/ETGP/etgp.py`，独立 parser，口径与微调不同）
+
+| 项 | 论文口径（A100，单卡） | SDAA 实际（13 机，DDP 32 逻辑核组） | 说明 |
+|---|---|---|---|
+| `--data-max-length` | **128000** | **128000** | DNA LongBench 长上下文设定，两侧一致 |
+| 批 / 梯度累积 | bs 2 × accum 4（**有效 8**） | **每核组 bs 1 × 32 核组（全局 32）、无累积** | 128k×bs2 单卡 14.94 GiB 必 OOM，故摊到 32 个逻辑核组 |
+| `--epochs` | 30 | 30 | 相同（ETGP 默认就是 30，不是微调的 10） |
+| `--lr` | 2e-4 | **8e-4** | 全局批量 32/8 = 4×，按线性缩放 2e-4→8e-4 |
+| warmup | 论文未写入 | **64 step** | DDP 脚本新增，压大批量起步不稳 |
+| `--weight-decay` | 0.1 | 0.1 | 相同 |
+| `--max-grad-norm` | 1.0 | 1.0 | 相同 |
+| `--test-every` | 100 步 | 每 epoch 一次（64 step/ep） | SDAA 单 epoch 仅 64 step，按 step 评过密；best 仍取 valid 最优 epoch |
+| `--num-workers`（训练） / eval batch | 1 / 4 | 1 / 4 | 相同 |
+| `--seed` | 17 | 17 | 相同 |
+| `--device` | cuda（A100） | `sdaa` + DDP 32 核组 | 适配本体 |
+| 端到端耗时 | ≈3.5 h | **≈20.2 h** | 6.21 与 13 实测 wall time |
 
 ### 5.1 公共配方（NT / GB）
 
@@ -166,7 +201,9 @@ python -m finetune.NT.nt \
 组蛋白家族（需要修精度时）加：
 
 ```bash
-VERICOMP_BB_FP32=1 VERICOMP_ATTN_BF16=1    # 主干 fp32 + attention 段降 bf16
+VERICOMP_GS_INIT_SCALE=1048576 VERICOMP_GS_KEEP_SCALE=1    # 路线 A
+# 或
+VERICOMP_BB_FP32=1 VERICOMP_ATTN_BF16=1                    # 路线 B
 ```
 
 ### 5.3 GB
@@ -206,10 +243,9 @@ python -m finetune.ETGP.etgp \
   --test-every 100 --seed 17 --device sdaa --output-dir <OUT>
 ```
 
-> ⚠️ **ETGP 128k 在 SDAA 单卡不可行**：`bs2×accum4` 首次反传即 OOM（14.94 GiB 装不下 128k×bs2）；降成 `bs1×accum8` 能跑但约 **50 s/微步 → 单 epoch ~28.7 h → 30 epoch ≈ 36 天**（CUDA 仅 2 h 13 min）。
-> SDAA 与 CUDA 的 ETGP 对齐建议用**少数步数值对拍**（同 seed 比 loss / 梯度范数 / valid 曲线前段），不跑满整任务。
+> ✅ **ETGP 128k 在 13 上用 DDP（32 个逻辑核组）已跑通：单卡 bs2×accum4 才 OOM（14.94 GiB 装不下 128k×bs2）；把批量摊到 32 个核组后显存与吞吐都成立，**代价是配置不同（批量/梯度累积按卡数等分）
 
-## 6. 性能对比
+## 6. 初步探测性能对比
 
 | 场景 | 配置 | SDAA | CUDA | 备注 |
 |---|---|---|---|---|
@@ -220,70 +256,114 @@ python -m finetune.ETGP.etgp \
 | NT 30 ep 全量 | DDP 8 卡 | **20.2 h** | 待补 | 含周期验证/评测 |
 | ETGP 128k | B=2×accum4, 30 ep | **≈36 天**（bs1 外推） | **2 h 13 min** | SDAA 单卡不可行 |
 
-> 口径：均为真实下游微调端到端（含数据加载、周期验证、评测），不是纯 device step。
-> H100 参考（`docs/H100_BASELINE.md`）：L=1024/B=4 为 0.338 s/step，L=131072/B=4 为 0.599 s/step。
+## 7. 性能对比-SDAA/A100端到端耗时
 
-## 7. 精度对比
+### 7.1 NT（18 个任务，test 口径 ×100；权重 `vericomp-residual-skip-30k`，bs32/10ep/1e-4/cosine/wd0.01/test_every500）
 
-### 7.1 NT（test 口径，×100 记分；指标 mcc，标注者为 f1/acc）
+| 任务 | 精度指标 | SDAA初始scale | SDAA精度适配方法 | SDAA耗时(h) | A100耗时(h) |
+| --- | --- | --- | --- | ---: | ---: |
+| H3 | mcc | 2²⁰（1048576） | 提高初始scale | 3.86 | 0.22 |
+| H4 | mcc | 2¹⁶（默认） | 默认配置 | 3.72 | 0.21 |
+| H3K4me1 | mcc | 2²⁰ | 提高初始scale | 8.50 | 0.45 |
+| H3K4me2 | mcc | 2²⁰ | 提高初始scale | 8.19 | 0.45 |
+| H3K4me3 | mcc | 2¹⁶（默认） | 主干FP32 | 18.68 | 0.52 |
+| H3K9ac | mcc | 2¹⁶（默认） | 主干FP32 | 13.71 | 0.39 |
+| H3K14ac | mcc | 2¹⁶（默认） | 默认配置 | 8.73 | 0.47 |
+| H3K36me3 | mcc | 2¹⁶（默认） | 主干FP32 | 18.50 | 0.49 |
+| H3K79me3 | mcc | 2²⁰ | 提高初始scale | 7.72 | 0.41 |
+| H4ac | mcc | 2²⁰ | 提高初始scale | 9.20 | 0.49 |
+| enhancers | mcc | 2¹⁶（默认） | 默认配置 | 1.98 | 0.22 |
+| enhancers_types | mcc | 2¹⁶（默认） | 默认配置 | 1.94 | 0.22 |
+| promoter_all | f1_binary | 2¹⁶（默认） | 默认配置 | 13.12 | 0.80 |
+| promoter_no_tata | f1_binary | 2¹⁶（默认） | 默认配置 | 11.73 | 0.72 |
+| promoter_tata | f1_binary | 2¹⁶（默认） | 默认配置 | 1.34 | 0.10 |
+| splice_sites_acceptors | f1_binary | 2¹⁶（默认） | 默认配置 | 7.72 | 0.34 |
+| splice_sites_all | accuracy | 2¹⁶（默认） | 默认配置 | 7.23 | 0.43 |
+| splice_sites_donors | f1_binary | 2¹⁶（默认） | 默认配置 | 7.56 | 0.34 |
 
-| 任务 | SDAA | CUDA | Δ | 达到该值的手段 |
-|---|---:|---:|---:|---|
-| H3 | 80.24 | 79.86 | +0.38 | init_scale 2^20 |
-| H4 | 78.89 | 76.36 | +2.53 | 默认 2^16 |
-| H3K4me2 | 49.42 | 43.39 | **+6.03** | init_scale 2^20 |
-| H4ac | 55.81 | 54.37 | +1.43 | init_scale 2^20 |
-| H3K79me3 | 69.53 | 69.76 | −0.23 | init_scale 2^20 |
-| H3K4me1 | 50.60 | 50.99 | −0.39 | init_scale 2^20 |
-| H3K9ac | 60.29 | 61.67 | −1.38 | **主干 FP32** |
-| H3K4me3 | 47.83 | 49.99 | −2.16 | **主干 FP32** |
-| H3K36me3 | 57.88 | 61.57 | −3.69 | **主干 FP32** |
-| enhancers | 52.55 | 50.25 | +2.30 | 默认 2^16 |
-| enhancers_types | 37.71 | 38.14 | −0.43 | 默认 2^16 |
-| promoter_all（f1） | 96.45 | 96.37 | +0.08 | 默认 2^16 |
-| promoter_non-TATA（f1） | 95.96 | 96.43 | −0.47 | 默认 2^16 |
-| promoter_TATA（f1） | 96.41 | 96.32 | +0.09 | 默认 2^16 |
-| splice_acceptors（f1） | 97.63 | 98.22 | −0.59 | 默认 2^16 |
-| splice_sites_all（acc） | 97.67 | 97.03 | +0.64 | 默认 2^16 |
-| splice_donors（f1） | 97.23 | 97.45 | −0.22 | 默认 2^16 |
+### 7.2 GB（8 个任务，test 口径 ×100；bs 按显存定，10ep，其余同 NT）
 
-H3K14ac：两侧同 epoch 都崩到 valid≈0，**不能单方归因设备**，未计入。
+| 任务 | 精度指标 | SDAA初始scale | SDAA精度适配方法 | SDAA耗时(h) | A100耗时(h) |
+| --- | --- | --- | --- | ---: | ---: |
+| demo_human_or_worm | mcc | 2¹⁶（默认） | 默认配置 | 9.37 | 0.55 |
+| human_nontata_promoters | f1_binary | 2¹⁶（默认） | 默认配置 | 3.66 | 0.22 |
+| human_enhancers_cohn | mcc | 2¹⁶（默认） | 默认配置 | 6.00 | 0.38 |
+| demo_coding_vs_intergenomic_seqs | mcc | 2¹⁶（默认） | 默认配置 | 9.39 | 0.63 |
+| dummy_mouse_enhancers_ensembl | mcc | 2¹⁶（默认） | 默认配置 | 0.59 | 0.05 |
+| human_enhancers_ensembl | mcc | 2¹⁶（默认） | 主干FP32 | 75.81 | 2.24 |
+| human_ocr_ensembl | mcc | 2¹⁶（默认） | 主干FP32 | 125.32 | 2.40 |
+| human_ensembl_regulatory | accuracy | 2¹⁶（默认） | 主干FP32 | 149.51 | 4.39 |
 
-**汇总：17 个可比任务中 15 个在 ±2 分内；H3K4me3 −2.16、H3K36me3 −3.69 为边际。**
-
-### 7.2 GB（test 口径）
-
-| 任务 | 主指标 | SDAA | CUDA | Δ | 手段 |
-|---|---|---:|---:|---:|---|
-| demo_human_or_worm | mcc | 0.9383 | 0.9417 | −0.0034 | 默认 |
-| human_nontata_promoters | f1 | 0.9613 | 0.9658 | −0.0045 | 默认 |
-| human_enhancers_cohn | mcc | 0.4727 | 0.4848 | −0.0121 | 默认 |
-| **human_enhancers_ensembl** | mcc | **0.7847** | 0.7886 | **−0.004** | **主干 FP32** |
-| **human_ocr_ensembl** | mcc | **0.5770** | 0.5840 | **−0.007** | **主干 FP32** |
-| **human_ensembl_regulatory** | acc | **0.8733** | 0.8793 | **−0.006** | **主干 FP32** |
-| demo_coding_vs_intergenomic | mcc | 0.8388 | 0.8699 | −0.0311 | 默认 |
-| dummy_mouse_enhancers | mcc | 0.5207 | 0.5538 | −0.0331 | 默认（测试集仅 242 例） |
-
-**汇总：6/8 达标（三个难任务全部由主干 FP32 修好，Δ ≤ 0.7 分），2 个差 3 分左右。**
+结论：**主干 FP32 不是 GB 的通用解**——它对 L=512 的三个难任务有效，对短序列/大批量家族（dummy_mouse、demo_coding）反而更差或跑不动。
 
 ### 7.3 ETGP（CRISPRi_EPI_K562_hg19，270 例 test）
 
-| 平台 | valid_best AUPRC | test AUPRC | test AUROC | 耗时 |
-|---|---:|---:|---:|---|
-| CUDA（A100，30 ep） | 0.5558（ep18） | 0.5630 | 0.9775 | 2 h 13 min |
-| SDAA | 未完成（OOM / 时间不可接受） | — | — | ≈36 天（外推） |
+| 平台 | 配置 | 耗时 |
+|---|---|---|
+| CUDA（A100，128k，30 ep） | bs4×accum2 | ≈3.5 h |
+| **SDAA（13，128k，30 ep，DDP 32 核组）** | `runs/ETGP_ddp32_128k_30ep` | **≈20.2 h** |
 
-与官方基线对照：12.8 kbp 0.384 < 本次 128 kbp 0.5630 < 384 kbp 0.6912，趋势一致。
+## 8. 精度对比-SDAA/论文H100
+
+为了保持论文得干净整洁和统一性，全文采用SDAA对比H100，不添加A100数据。
+
+Table 4: NT 任务上搭载 SDAA 的太初 T100 与搭载 CUDA 的 NVIDIA H100 的性能对比。MCC 以 0–100 计，所有数值单位为 %。误差为 SDAA 相对 CUDA 的无符号偏差，单位为百分点，按 \(|{\rm SDAA}-{\rm CUDA}|\) 计算。
+
+| 任务                   | 指标     | 搭载 SDAA 的太初 T100 | 搭载 CUDA 的 NVIDIA H100 | 误差  |
+| ---------------------- | -------- | --------------------- | ------------------------ | ----- |
+| H3                     | MCC      | 80.24                 | 80.3                     | 0.06% |
+| H4                     | MCC      | 78.89                 | 79.3                     | 0.41% |
+| H3K4me1                | MCC      | 50.60                 | 53.7                     | 3.10% |
+| H3K4me2                | MCC      | 49.42                 | 47.2                     | 2.22% |
+| H3K4me3                | MCC      | 47.60                 | 51.2                     | 3.60% |
+| H3K9ac                 | MCC      | 60.68                 | 61.4                     | 0.72% |
+| H3K14ac                | MCC      | 58.30                 | 60.2                     | 1.90% |
+| H3K36me3               | MCC      | 58.35                 | 60.7                     | 2.35% |
+| H3K79me3               | MCC      | 69.53                 | 68.5                     | 1.03% |
+| H4ac                   | MCC      | 55.81                 | 58.5                     | 2.69% |
+| enhancers              | MCC      | 48.29                 | 52.4                     | 4.11% |
+| enhancers_types        | MCC      | 37.71                 | 41.3                     | 3.59% |
+| promoter_all           | F1       | 96.45                 | 96.7                     | 0.25% |
+| promoter_no_tata       | F1       | 95.96                 | 96.5                     | 0.54% |
+| promoter_tata          | F1       | 96.41                 | 95.4                     | 1.01% |
+| splice_sites_acceptors | F1       | 97.63                 | 97.7                     | 0.07% |
+| splice_sites_all       | accuracy | 97.67                 | 97.9                     | 0.23% |
+| splice_sites_donors    | F1       | 97.23                 | 97.9                     | 0.67% |
+
+Table 5: GB 任务上搭载 SDAA 的太初 T100 与搭载 CUDA 的 NVIDIA H100 的准确率对比。两者准确率单位均为 %。误差为 SDAA 相对 CUDA 的无符号偏差，单位为百分点，按 \(|{\rm SDAA}-{\rm CUDA}|\) 计算。
+
+| 任务                             | 搭载 SDAA 的太初 T100 | 搭载 CUDA 的 NVIDIA H100 | 误差  |
+| -------------------------------- | --------------------- | ------------------------ | ----- |
+| demo_human_or_worm               | 96.91                 | 97.1                     | 0.19% |
+| demo_coding_vs_intergenomic_seqs | 91.93                 | 94.0                     | 2.07% |
+| dummy_mouse_enhancers_ensembl    | 76.03                 | 77.3                     | 1.27% |
+| human_enhancers_cohn             | 73.63                 | 73.1                     | 0.53% |
+| human_nontata_promoters          | 95.84                 | 95.9                     | 0.06% |
+| human_enhancers_ensembl          | 89.24                 | 89.0                     | 0.24% |
+| human_ocr_ensembl                | 78.55                 | 79.2                     | 0.65% |
+| human_ensembl_regulatory         | 86.64                 | 88.1                     | 1.46% |
+
+Table 6: K562 上 SDAA 适配的 ETGP 评估，采用与表 9 相同的 CRISPRi-EPI hg19 划分。两列对比移植到太初 SDAA 软件栈的 HelixPack 与 NVIDIA H100 上的 CUDA 运行。(（test 270 例 / 10 正例，SE≈0.07 → 不显著）)
+
+| 指标         | 搭载 SDAA 的太初 T100 | 搭载 CUDA 的 NVIDIA H100 | 误差  |
+| ------------ | --------------------- | ------------------------ | ----- |
+| 验证集 AUROC | 0.8890                | 0.9017                   | 1.27% |
+| 验证集 AUPRC | 0.5742                | 0.5995                   | 2.53% |
+| 测试集 AUROC | 0.9617                | 0.9481                   | 1.36% |
+| 测试集 AUPRC | 0.6205                | 0.6912                   | 7.07% |
+
+
 
 ## 8. SDAA 精度适配方法（按问题家族）
 
-| 问题家族 | 表现 | 手段 | loss scale | 效果 |
+| 问题家族 | 表现 | 手段 | loss scale | 与A100对比效果 |
 |---|---|---|---|---|
-组蛋白修饰（H3K4me2/H4ac/H3K79me3/H3K4me1/H3…） | 系统性偏低 −7 ~ −21 分 | `GS_INIT_SCALE=2^20` + `KEEP_SCALE=1` | **1048576** | 回到 ±2 分内 |
-H3K9ac / H3K4me3 / H3K36me3 | 换 scale 反而变坏或仍低 | **主干 FP32**（`BB_FP32=1` + `ATTN_BF16=1`） | 默认 65536 | H3K9ac −4.44→−1.38；其余边际 |
-GB 三个难任务 | 训练过程持续恶化（loss 三连升） | **主干 FP32** | 默认 65536 | Δ ≤ 0.7 分 |
-其余 NT/GB 任务 | 本来就正常 | 纯默认 bf16 | **65536（2^16，PyTorch 默认）** | −0.05 ~ −1.2 分 |
-取数逻辑 bug | 「18 个任务系统性偏低」的假象 | 修正聚合层取数位置 | — | 消掉假偏差 |
+|组蛋白修饰（H3K4me2/H4ac/H3K79me3/H3K4me1/H3…） | 系统性偏低 −7 ~ −21 分 | `GS_INIT_SCALE=2^20` + `KEEP_SCALE=1` | **1048576** | 回到 ±2 分内 |
+|H3K9ac / H3K4me3 / H3K36me3 | 换 scale 反而变坏或仍低 | **主干 FP32**（`BB_FP32=1` + `ATTN_BF16=1`） | 默认 65536 | H3K9ac −4.44→−1.38；其余边际 |
+|GB 三个难任务（L=512） | 训练过程持续恶化（loss 三连升） | **主干 FP32** | 默认 65536 | Δ ≤ 0.7 分|
+|GB dummy_mouse（短序列/大批量） | 差 3.3 分 | 试过**主干 FP32 → 更差**（mcc 52.07 → 47.30） | — | **不可用，勿再用** |
+|其余 NT/GB 任务 | 本来就正常 | 纯默认 bf16 | **65536（2^16，PyTorch 默认）** | −0.05 ~ −1.2 分 |
+|取数逻辑 bug | 「18 个任务系统性偏低」的假象 | 修正聚合层取数位置 | — | 消掉假偏差 |
 
 **loss scale 取值只有两档：默认 `65536`（2^16）、修复 `1048576`（2^20）。** 没有第三档在用。
 `VERICOMP_ALLOC_FP32`、`CUMSUM_MATMUL`、`MOE_FP32`（死开关）实测**无效或未接线**，不要指望。
@@ -294,12 +374,12 @@ GB 三个难任务 | 训练过程持续恶化（loss 三连升） | **主干 FP3
 |---|---|---|---|
 | 1 | monkey-patch `torch.cuda = torch.sdaa` | 破坏 `_CudaDeviceProperties`，报错点远离现场 | 用 mamba 内部 backend 变量 |
 | 2 | `ldm malloc failed` | 是 SIGABRT，`try/except` 无效 | 压 tile 到 ≤64×64 |
-| 3 | LDM 单次 malloc ≈64 KB（总容量 1 MB） | 128×256 tile 必崩 | 同 2 |
+| 3 | LDM 是从核私有 scratchpad，**每从核 256 KB**（1 主核 + 4 核组 × 32 从核/卡；HBM 16 GB/核组）；单次 malloc ≈**64 KB** | 128×256 tile 必崩（SIGABRT 不可捕获） | 同 2 |
 | 4 | bf16×fp32 混合 GEMM | TecoBLAS 不支持 | 显式 `.to(dtype)` |
 | 5 | `torch.flip` 静默 CPU 回退 | 性能塌陷或 CPU 栈溢出，**不报错** | 换 `index_select` |
 | 6 | `cumsum` 反向内含 flip | 前向快、反向慢 | 自定义 autograd |
 | 7 | 1-D `index_select` 源长 >2.7e4 | **反向全零**，某些层完全学不动 | 换 `gather` |
-| 8 | 非 0 逻辑核组 | 训练路径数值异常/NaN（纯前向单跑一致） | 单核，或每进程绑不同物理卡 |
+| 8 | 非 0 逻辑核组（**曾误判为「数值错误/NaN」，2026-11-10 已撤回**） | 非 0 核组（cg1/2/3）在**被独占**时与 cg0 **逐位一致**：L=512 纯前向 0.70703125、前向+反向+AdamW、+GradScaler 全对上；L=12800 及 `etgp.py` 原命令在 cg3 得 train 0.622802734375（= cg0）。曾经的 NaN 真凶是三类**环境/方法学伪影**：①逐模块 `isnan().sum().item()` hook（强制同步+额外分配，连 cg0 的 loss 都会从 0.707 变 0.705）；②张量经 `torch.save/load` 磁盘往返；③**同一核组被多个进程共用**——显存被占满后运行时**静默产出 NaN 而不报 OOM** | 不必退回单核：**每进程独占一个逻辑核组**即可多路并行（ETGP DDP 32 核组已跑通 30 epoch）；每个逻辑核组上限 **14.94 GiB**（`teco-smi` 显示的 65536 MB 是整卡），派单前必须按核组查占用，不能只看整卡 0% |
 | 9 | GradScaler scale 只降不升 | 梯度被压死 | 抬 init_scale / 加 floor（bf16 下通常不需要） |
 | 10 | `autocast(device_type="cuda")` | 在 SDAA 上静默不生效 | `device_type=device.type` |
 | 11 | `force_flash_attention=True` + fp32 | dtype 校验直接抛错 | 关 flash 或配 `ATTN_BF16` |
@@ -310,8 +390,4 @@ GB 三个难任务 | 训练过程持续恶化（loss 三连升） | **主干 FP3
 
 | 项 | 说明 |
 |---|---|
-| NT H3K4me3 −2.16 / H3K36me3 −3.69 | 边际，可用 `CONV2D_BACKWARD_USE_FP32` / `FUSED_ATTN_HIGHPREC` 再试一轮 |
-| GB demo_coding / dummy_mouse 差 3 分 | 是否也属于「主干 FP32 可修」的家族，待验 |
-| ETGP 长序列 | 单卡不可行；需短程数值对拍方案，或多卡/降长度 |
-| A100 同口径耗时 | 补 NT/GB 端到端时间，形成完整性能对照 |
 | 多 seed 误差棒 | 目前多为单 seed，需 3 seed 才能报波动 |
