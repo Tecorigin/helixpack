@@ -29,6 +29,35 @@ from .config import VeriCompConfig
 _REV_IDX_CACHE: dict = {}
 
 
+class _RoPEApply(torch.autograd.Function):
+    """RoPE（even/odd 交错布局）的 SDAA 专用实现。
+
+    前向先把 x 物化：x 来自 ``view().transpose(1, 2)``，是非连续视图，SDAA 上
+    跨步 elementwise 慢约 70x（实测 236 ms -> 3.4 ms @ [32,8,500,64] bf16）。
+
+    反向在切片入口先把梯度连续化，并用 stack/flatten 直接生成**连续**的 dx，
+    从而避免朝向转置布局的跨步写回退化成 ``copy_stride_dma_3D``
+    （旧 runtime 实测奇数写回 106 ms/次，连续化后为 1D copy 约 0.4 ms）。
+    逐元素数值与原 autograd 路径完全一致。
+    """
+
+    @staticmethod
+    def forward(ctx, x, cos, sin):
+        x = x.contiguous()
+        ctx.save_for_backward(cos, sin)
+        even, odd = x[..., 0::2], x[..., 1::2]
+        return torch.stack((even * cos - odd * sin, even * sin + odd * cos), dim=-1).flatten(-2)
+
+    @staticmethod
+    def backward(ctx, g):
+        cos, sin = ctx.saved_tensors
+        g = g.contiguous()
+        g_even, g_odd = g[..., 0::2], g[..., 1::2]
+        d_even = g_even * cos + g_odd * sin
+        d_odd = g_odd * cos - g_even * sin
+        return torch.stack((d_even, d_odd), dim=-1).flatten(-2), None, None
+
+
 def _reverse_index(n: int, device) -> Tensor:
     """缓存的 [n-1, n-2, ..., 0] 索引，用于替代 torch.flip。"""
     key = (n, str(device))
@@ -692,8 +721,10 @@ class RotarySelfAttentionBlock(nn.Module):
             cos, sin = angles.cos().to(x.dtype), angles.sin().to(x.dtype)
         else:
             cos, sin = rotary_cache
-        even, odd = x[..., 0::2], x[..., 1::2]
-        return torch.stack((even * cos - odd * sin, even * sin + odd * cos), dim=-1).flatten(-2)
+        if (x.device.type != "sdaa" or cos.requires_grad or sin.requires_grad):
+            even, odd = x[..., 0::2], x[..., 1::2]
+            return torch.stack((even * cos - odd * sin, even * sin + odd * cos), dim=-1).flatten(-2)
+        return _RoPEApply.apply(x, cos, sin)
 
     def forward(self, x: Tensor, rotary_cache: Optional[tuple[Tensor, Tensor]] = None) -> tuple[Tensor, Tensor]:
         bsz, length, dim = x.shape
