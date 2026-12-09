@@ -650,13 +650,9 @@ class SparseMoE(nn.Module):
             token_idx, slot = torch.where(selected_experts == expert_idx)
             if token_idx.numel() == 0:
                 continue
-            # SDAA: 1-D index_select 的 backward 在源长度 > ~2.7e4 时返回全零
-            # 梯度（静默），会让 router 完全不学；gather 前向等价且反向正确。
-            expert_input = flat.gather(
-                0, token_idx.unsqueeze(-1).expand(-1, flat.shape[-1]))
-            expert_output = expert(expert_input)
-            _w = routing_weights.gather(0, token_idx.unsqueeze(-1)).squeeze(-1)
-            expert_output = expert_output * _w.to(expert_output.dtype).unsqueeze(-1)
+            expert_output = expert(flat[token_idx])
+            expert_output = expert_output * routing_weights[token_idx, slot].to(
+                expert_output.dtype).unsqueeze(-1)
             # The expert matmul may be autocast to BF16 while ``flat`` (and
             # therefore the accumulation buffer) remains FP32.  Accumulate in
             # the buffer dtype so mixed-precision training works correctly.
