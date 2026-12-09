@@ -4,6 +4,21 @@
 > 机器：172.30.20.13（8×SDAA）｜CUDA 参照机：6.21（A100）
 > 代码：`helixpack`（本仓库，分支 `adapt/sdaa`）｜参照实现：`VeriComp-Release`（同源早期快照，已完整适配）
 
+## 更新记录
+20261125：
+1. 提供torch_sdaa(20261125.7.41.dev0+git6807523) 修复了 `torch.flip` 静默 CPU 回退 ，index_select反向在被索引维 >10240时全零，index_add_前向在末维 ≥22k 时值错误的问题
+2. **flip 回原生**：`vericomp/modeling.py:_flip_align` / `_CumsumNoFlip.backward`、`vericomp/backbone.py:reverse_complement_ids`
+   改回 `torch.flip`（新 runtime 已有 `flip_dma_row*` 内核，不再 cpufallback）。
+   单次 0.06–0.95 ms → **0.010–0.019 ms**（旧 index_select 绕法比原生慢 17–530×）；保留 `VERICOMP_LEGACY_FLIP=1` 回退。
+3. **RoPE 提速**：新增 `_RoPEApply`，前向物化 `x`、反向入口连续化梯度并输出连续 `dx`。
+   fwd+bwd **240.65 → 7.35 ms（32.7×）**，`copy_stride_dma_ND` 消失、写回变 1D copy ≈0.41 ms。
+4. **MoE 恢复上游**：`SparseMoE` 稀疏分支回到 `flat[token_idx]` + `routing_weights[token_idx, slot]`
+   （旧 gather 绕法丢了 `slot`，输出相对误差 60%；且慢 45–93×）。
+5. **清理**：`.gitignore` 加 `*.bak` / `*.bak_*`，删除 3 个误提交的备份文件。
+
+
+
+
 ## 1. 底层组件（SDAA 团队提供）
 
 | 组件 | 版本 | 状态 |
