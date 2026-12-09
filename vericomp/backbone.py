@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import inspect
+import os
 from importlib import import_module
 from pathlib import Path
 
@@ -33,14 +34,17 @@ def reverse_complement_ids(input_ids):
     global _COMPLEMENT_IDS
     if _COMPLEMENT_IDS is None or _COMPLEMENT_IDS.device != input_ids.device:
         _COMPLEMENT_IDS = input_ids.new_tensor([3, 2, 1, 0, 4, 5])
-    n = input_ids.shape[-1]
-    key = (n, str(input_ids.device))
-    rev = _REV_CACHE.get(key)
-    if rev is None:
-        rev = torch.arange(n - 1, -1, -1, device=input_ids.device, dtype=torch.long)
-        _REV_CACHE[key] = rev
-    # torch_sdaa 无 flip kernel（会静默回退 CPU）；index_select 全程 on-device
-    return _COMPLEMENT_IDS[input_ids.index_select(-1, rev)]
+    # 原生 flip：torch_sdaa >= 20261125 已提供设备内核；
+    # 旧运行时设 VERICOMP_LEGACY_FLIP=1 回退到 index_select。
+    if os.environ.get("VERICOMP_LEGACY_FLIP", "0") == "1":
+        n = input_ids.shape[-1]
+        key = (n, str(input_ids.device))
+        rev = _REV_CACHE.get(key)
+        if rev is None:
+            rev = torch.arange(n - 1, -1, -1, device=input_ids.device, dtype=torch.long)
+            _REV_CACHE[key] = rev
+        return _COMPLEMENT_IDS[input_ids.index_select(-1, rev)]
+    return _COMPLEMENT_IDS[input_ids.flip(dims=[-1])]
 
 
 def extract_feature(backbone, input_ids, feature: str, *, dual_strand: bool = False):

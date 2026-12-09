@@ -11,6 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
+import os
+
 import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
@@ -37,16 +39,21 @@ def _reverse_index(n: int, device) -> Tensor:
     return idx
 
 
+# torch_sdaa >= 20261125 (7.41) 已提供原生 flip 设备内核（flip_dma_row*），实测比
+# index_select 绕法快 17~530x。默认走原生；旧运行时设 VERICOMP_LEGACY_FLIP=1 回退。
+LEGACY_FLIP = os.environ.get("VERICOMP_LEGACY_FLIP", "0") == "1"
+
+
 def _flip_align(x: Tensor, dim: int) -> Tensor:
-    """等价 torch.flip，但不走 CPU 回退（torch_sdaa 无 flip kernel）。"""
-    if x.device.type != "sdaa":
-        return torch.flip(x, dims=[dim])
-    dim = dim if dim >= 0 else x.dim() + dim
-    return x.index_select(dim, _reverse_index(x.shape[dim], x.device))
+    """等价 torch.flip；仅 LEGACY_FLIP（旧 torch_sdaa 无 flip kernel）时用 index_select。"""
+    if LEGACY_FLIP and x.device.type == "sdaa":
+        d = dim if dim >= 0 else x.dim() + dim
+        return x.index_select(d, _reverse_index(x.shape[d], x.device))
+    return torch.flip(x, dims=[dim])
 
 
 class _CumsumNoFlip(torch.autograd.Function):
-    """前向 cumsum；反向用「反向 cumsum + 总和相减」，避免 flip 落到 CPU。"""
+    """前向 cumsum；反向走两次 flip（原生 flip 就绪后与 CUDA 路径逐位一致）。"""
 
     @staticmethod
     def forward(ctx, x, dim):
@@ -58,7 +65,7 @@ class _CumsumNoFlip(torch.autograd.Function):
     def backward(ctx, g):
         (x,) = ctx.saved_tensors
         dim = ctx.dim
-        if x.device.type != "sdaa":
+        if not LEGACY_FLIP:
             return torch.flip(torch.cumsum(torch.flip(g, dims=[dim]), dim=dim), dims=[dim]), None
         total = g.sum(dim=dim, keepdim=True)
         rev = torch.cumsum(_flip_align(g, dim), dim=dim)
